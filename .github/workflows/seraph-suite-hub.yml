@@ -300,6 +300,30 @@ jobs:
                 gescannt, "Dateien, Exit", rc)
           if gescannt == 0:
               sys.exit("Semgrep hat 0 Dateien gescannt")
+          # Bandit-Entscheidung gilt auch fuer Semgrep (Hermes 06.12.2026): dynamic-urllib und Bandit B310 melden
+          # dieselbe Stelle. Traegt die Fundzeile "# nosec B310" mit Begruendung, faellt der Semgrep-Fund weg.
+          # Anlass: 211 #26, 042 #122, 100 #148 setzten nosec, Semgrep meldete dieselben Zeilen neu (63 in 100).
+          # Nur diese eine Regel, nur mit ausdruecklichem B310; ein nacktes "# nosec" zaehlt nicht.
+          import re
+          gleich_bandit = {"dynamic-urllib-use-detected": "B310"}
+          weg = []
+          for r in list(d.get("results") or []):
+              regel = str(r.get("check_id", "")).rsplit(".", 1)[-1]
+              test_id = gleich_bandit.get(regel)
+              if not test_id:
+                  continue
+              start = int((r.get("start") or {}).get("line") or 0)
+              ende = int((r.get("end") or {}).get("line") or start)
+              try:
+                  zeilen = Path(str(r.get("path", ""))).read_text(encoding="utf-8", errors="replace").splitlines()
+              except OSError:
+                  continue
+              stelle = zeilen[max(start, 1) - 1:max(ende, start)]
+              if any(re.search(r"#\s*nosec\b[^#]*\b%s\b" % test_id, z) for z in stelle):
+                  weg.append(r)
+          weg_ids = {id(r) for r in weg}
+          d["results"] = [r for r in d.get("results") or [] if id(r) not in weg_ids]
+          print("Semgrep: wie Bandit nosec entschieden,", len(weg), "Funde nicht gemeldet")
           # Fingerprint fuer DefectDojo (Hermes 20.11.2026): Semgrep ohne Login schreibt in jeden Fund "requires login",
           # DefectDojo ordnete damit jeden Bericht genau einem Fund zu. Neu: sha256 aus Regel, Pfad, Quelltext der
           # Fundzeilen (je Zeile ohne Randleerraum) und laufender Nummer bei gleichem Schluessel. Unabhaengig von der
