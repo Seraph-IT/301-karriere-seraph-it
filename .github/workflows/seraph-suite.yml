@@ -43,4 +43,13 @@ jobs:
       # Ohne test_befehl sucht der Hub einen eigenen Workflow mit Testaufruf auf push und pull_request, sonst rot.
       # tests_begruendung: "Repo hat nichts, was ein Test pruefen kann, weil ..."
       # tests_in: "ci.yml"
-    secrets: inherit
+      # CodeRabbit-Befunde offener PRs nach DefectDojo (Standardbranch, Secret CODERABBIT_GITHUB_TOKEN, Lesen):
+      # coderabbit_repo: "warmbly/warmbly"
+      # coderabbit_trockenlauf: true   # erst nur lesen und DefectDojo per GET pruefen, nichts hochladen
+    # Nur die Secrets, die der Hub liest, statt secrets: inherit (Semgrep secrets-inherit, 608 #174, 06.12.2026).
+    secrets:
+      DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+      DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+      DEPENDENCYTRACK_URL: ${{ secrets.DEPENDENCYTRACK_URL }}
+      DEPENDENCYTRACK_API_KEY: ${{ secrets.DEPENDENCYTRACK_API_KEY }}
+      CODERABBIT_GITHUB_TOKEN: ${{ secrets.CODERABBIT_GITHUB_TOKEN }}

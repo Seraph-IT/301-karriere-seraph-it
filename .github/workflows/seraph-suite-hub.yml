@@ -67,6 +67,27 @@ on:
       produkt_typ:
         type: string
         default: "Research and Development"
+      coderabbit_repo:
+        description: "Optional: GitHub-Repo (org/repo), dessen CodeRabbit-Befunde nach DefectDojo kommen. Leer = aus."
+        type: string
+        default: ""
+      coderabbit_trockenlauf:
+        description: "true: nur lesen (Befunde holen, DefectDojo per GET pruefen), nichts hochladen."
+        type: boolean
+        default: false
+    # Benannt, damit ein Aufrufer genau diese uebergibt statt secrets: inherit (Semgrep secrets-inherit, 608 #174,
+    # 06.12.2026). Alle optional: die Upload-Jobs pruefen selbst und werden rot, wenn eins fehlt.
+    secrets:
+      DEFECTDOJO_URL:
+        required: false
+      DEFECTDOJO_API_TOKEN:
+        required: false
+      DEPENDENCYTRACK_URL:
+        required: false
+      DEPENDENCYTRACK_API_KEY:
+        required: false
+      CODERABBIT_GITHUB_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -86,7 +107,7 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Install gitleaks 8.28.0
@@ -106,6 +127,8 @@ jobs:
           VORHER: ${{ github.event.before }}
           JETZT: ${{ github.sha }}
           STANDARD: ${{ github.event.repository.default_branch || 'main' }}
+          EREIGNIS: ${{ github.event_name }}
+          ZWEIG: ${{ github.ref_name }}
         run: |
           set -uo pipefail
           # Jeder Scan beginnt bei HEAD (= github.sha) und nie bei allen Refs: ohne --log-opts liest gitleaks alle
@@ -113,11 +136,11 @@ jobs:
           # nur ueber Ausschluesse hinter HEAD.
           [ "$(git rev-parse HEAD)" = "${JETZT}" ] || { echo "::error::HEAD ist nicht github.sha"; exit 1; }
           null=0000000000000000000000000000000000000000
-          if [ "${{ github.event_name }}" = "push" ] && [ -n "${VORHER:-}" ] && [ "${VORHER}" != "${null}" ] \
+          if [ "${EREIGNIS}" = "push" ] && [ -n "${VORHER:-}" ] && [ "${VORHER}" != "${null}" ] \
              && git cat-file -e "${VORHER}^{commit}" 2>/dev/null; then
             ausschluss=" ^${VORHER}"
           elif git rev-parse -q --verify "origin/${STANDARD}" >/dev/null \
-               && [ "${{ github.ref_name }}" != "${STANDARD}" ]; then
+               && [ "${ZWEIG}" != "${STANDARD}" ]; then
             # Neuer Branch, Nachtlauf oder manuell auf einem Branch: alles, was nicht auf dem Standardbranch ist.
             ausschluss=" ^origin/${STANDARD}"
           else
@@ -146,7 +169,7 @@ jobs:
             || { echo "::error::Gitleaks: Bericht ist kein gueltiges JSON"; exit 1; }
           # Marke fuer den DefectDojo-Upload: nur mit ihr werden behobene Funde geschlossen.
           echo ja > gitleaks-report.json.vollstaendig
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: gitleaks-report
@@ -176,7 +199,7 @@ jobs:
       # "ja" blockiert nur NEUE Funde der Stufe ERROR gegenueber main (--baseline-commit), nie den Bestand.
       SERAPH_REGELN_BLOCKIEREN: "nein"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Semgrep 1.172.0 aus dem Image
@@ -283,16 +306,35 @@ jobs:
                     try { ... } catch ($E) { ... $X.exec("ROLLBACK"); ... }
           # <<< eingebettet: javascript-seraph
           REGELN
-            konf+=(--config p/javascript --config p/typescript --config /tmp/seraph-js-regeln.yml)
+            konf+=(--config p/javascript --config p/typescript)
+            seraph_js=ja
             echo "JS/TS im Repo: p/javascript, p/typescript und javascript-seraph aktiv"
           fi
           semgrep scan "${konf[@]}" --metrics=off --json --output semgrep-report.json --quiet . || rc=$?
           test -s semgrep-report.json
-          SCANNER_RC="${rc}" python3 - <<'PY'
+          rm -f semgrep-seraph.json
+          if [ "${seraph_js:-}" = ja ]; then
+            # Eigener Lauf (Hermes 06.12.2026): nach 3 Timeouts der Pakete auf einer Datei ueberspringt Semgrep dort
+            # alle weiteren Regeln (--timeout-threshold 3). Im gemeinsamen Lauf fehlten so 9 Funde in 420 portal_app.js.
+            rc2=0
+            # --timeout 30 nur hier (4 Regeln): das Bundle in 300 lief mit 5 s in 1 von 3 Laeufen in den Timeout,
+            # dann fehlten 5 Funde. Der Hauptlauf behaelt die Voreinstellung (Hermes 06.12.2026).
+            semgrep scan --config /tmp/seraph-js-regeln.yml --timeout 30 --metrics=off --json \
+              --output semgrep-seraph.json --quiet . || rc2=$?
+            test -s semgrep-seraph.json
+            [ "${rc2}" -le 1 ] || rc="${rc2}"
+          fi
+          SCANNER_RC="${rc}" SERAPH_JS="${seraph_js:-}" python3 - <<'PY'
           import hashlib, json, os, sys
           from collections import Counter
           from pathlib import Path
           d = json.load(open("semgrep-report.json"))
+          if os.environ.get("SERAPH_JS") == "ja":
+              z = json.load(open("semgrep-seraph.json"))
+              d["results"] = (d.get("results") or []) + (z.get("results") or [])
+              bekannt = {json.dumps(e, sort_keys=True) for e in d.get("errors") or []}
+              d["errors"] = (d.get("errors") or []) + [e for e in z.get("errors") or []
+                                                       if json.dumps(e, sort_keys=True) not in bekannt]
           gescannt = len((d.get("paths") or {}).get("scanned") or [])
           schwer = [e for e in d.get("errors") or [] if str(e.get("level", "")).lower() == "error"]
           rc = int(os.environ["SCANNER_RC"])
@@ -351,7 +393,13 @@ jobs:
           else:
               print(f"::warning::Semgrep: Exit {rc}, {len(schwer)} Fehler der Stufe error, Fingerprints eindeutig "
                     f"{eindeutig}, DefectDojo schliesst nichts")
-          seraph = [r for r in d.get("results") or [] if str(r.get("check_id", "")).startswith("javascript-seraph.")]
+          # Semgrep stellt der Regel-ID den Ordner der Regeldatei voran ("tmp.javascript-seraph.js-..." aus /tmp).
+          # Bis 06.12.2026 stand hier startswith("javascript-seraph."): der Zaehler war immer 0 (Positivprobe Hermes).
+          seraph = [r for r in d.get("results") or []
+                    if re.search(r"(^|\.)javascript-seraph\.", str(r.get("check_id", "")))]
+          if os.environ.get("SERAPH_JS") == "ja" or seraph:
+              je_regel = Counter(str(r.get("check_id", "")).rsplit(".", 1)[-1] for r in seraph)
+              print("javascript-seraph:", len(seraph), "Funde", dict(sorted(je_regel.items())))
           if seraph:
               print(f"::warning::javascript-seraph: {len(seraph)} Funde (Bericht, siehe DefectDojo)")
           PY
@@ -378,7 +426,7 @@ jobs:
             || { echo "::warning::keine Vergleichsbasis, nichts blockiert"; exit 0; }
           semgrep scan --config /tmp/seraph-js-regeln.yml --severity ERROR --baseline-commit "${basis}" \
             --metrics=off --error .
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: semgrep-report
@@ -391,8 +439,8 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ inputs.python_version }}
       - name: Arbeitsverzeichnis nicht leer
@@ -414,8 +462,34 @@ jobs:
             exit 0
           fi
           pip install --quiet 'bandit[toml]==1.8.6'
+          # Zwei Laeufe (Hermes 10.12.2026, Dev-ITSM B701): Lauf 1 prueft alles ausser Testordnern (tests/, test/) ohne
+          # jede Ausnahme. Lauf 2 prueft nur die Testordner und laesst allein B701 (jinja2 autoescape=False) aus: dort
+          # rendert Jinja Ansible-Vorlagen und Konfigurationsdateien (INI, YAML, systemd), kein HTML; autoescape wuerde
+          # die Ausgabe verfaelschen (146 von 149 Funden am 10.12.2026). Im Code ausserhalb der Testordner feuert B701
+          # weiter (106 tests/unit/test_hub_bandit_b701.py). Beide Berichte ergeben zusammen bandit-report.json.
           rc=0
-          bandit -r . -f json -o bandit-report.json --severity-level medium -x ./.git,./node_modules,./.venv || rc=$?
+          bandit -r . -f json -o bandit-code.json --severity-level medium \
+            -x ./.git,./node_modules,./.venv,*/tests/*,*/test/* || rc=$?
+          mapfile -t testordner < <(find . \( -path ./.git -o -path ./node_modules -o -path ./.venv \) -prune -o \
+            -type d \( -name tests -o -name test \) -print -prune)
+          rc2=0
+          if [ "${#testordner[@]}" -gt 0 ]; then
+            bandit -r "${testordner[@]}" -f json -o bandit-tests.json --severity-level medium --skip B701 || rc2=$?
+          else
+            echo '{"results": [], "errors": [], "metrics": {"_totals": {"loc": 0}}}' > bandit-tests.json
+          fi
+          [ "${rc2}" -gt "${rc}" ] && rc="${rc2}"
+          test -s bandit-code.json && test -s bandit-tests.json
+          python3 - <<'PY'
+          import json
+          a, b = json.load(open("bandit-code.json")), json.load(open("bandit-tests.json"))
+          loc = lambda d: ((d.get("metrics") or {}).get("_totals") or {}).get("loc", 0)
+          d = {"results": (a.get("results") or []) + (b.get("results") or []),
+               "errors": (a.get("errors") or []) + (b.get("errors") or []),
+               "metrics": {"_totals": {"loc": loc(a) + loc(b)}},
+               "generated_at": a.get("generated_at")}
+          json.dump(d, open("bandit-report.json", "w"))
+          PY
           test -s bandit-report.json
           SCANNER_RC="${rc}" python3 - <<'PY'
           import json, os, sys
@@ -432,7 +506,7 @@ jobs:
           else:
               print(f"::warning::Bandit: Exit {rc}, {len(fehler)} Dateien nicht gelesen, DefectDojo schliesst nichts")
           PY
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: bandit-report
@@ -448,7 +522,7 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Trivy v0.72.0
         run: |
           # Gepinnt mit Pruefsumme (19.11.2026). Vorher: curl -sfL .../main/contrib/install.sh | sh ohne pipefail.
@@ -501,7 +575,7 @@ jobs:
           else
             echo ja > trivy-fs-report.json.vollstaendig
           fi
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: trivy-fs-report
@@ -522,7 +596,7 @@ jobs:
     # (pillow), beide behoben (100 #118, 631 #6).
     needs: [sca-trivy]
     steps:
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
         with:
           name: trivy-fs-report
           path: bericht
@@ -563,7 +637,7 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Trivy v0.72.0
         run: |
           # Gepinnt mit Pruefsumme (19.11.2026). Vorher: curl -sfL .../main/contrib/install.sh | sh ohne pipefail.
@@ -618,7 +692,7 @@ jobs:
           else
             echo ja > trivy-config-report.json.vollstaendig
           fi
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: trivy-config-report
@@ -631,8 +705,8 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ inputs.python_version }}
       - name: Arbeitsverzeichnis nicht leer
@@ -664,7 +738,7 @@ jobs:
           else
             echo "::warning::Checkov: Exit ${rc} oder kein gueltiges JSON, DefectDojo schliesst nichts"
           fi
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: checkov-report
@@ -680,7 +754,7 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install syft v1.33.0
         run: |
           # Gepinnt mit Pruefsumme (19.11.2026), wie Trivy: vorher install.sh von main per Pipe ohne pipefail.
@@ -714,7 +788,7 @@ jobs:
           print("SBOM:", d.get("specVersion"), len(d.get("components") or []), "Komponenten")
           sys.exit(0 if d.get("specVersion") == "1.6" else 1)
           PY
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
           name: sbom-cyclonedx
@@ -728,13 +802,16 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ inputs.python_version }}
       - name: Vorbereitung
         if: inputs.vorbereitung != ''
-        run: ${{ inputs.vorbereitung }}
+        # Befehl des Aufrufers ueber env statt ${{ }} im Skript (Semgrep run-shell-injection, 608 #174, 06.12.2026).
+        env:
+          VORBEREITUNG: ${{ inputs.vorbereitung }}
+        run: bash -eo pipefail -c "${VORBEREITUNG}"
       - name: Arbeitsverzeichnis nicht leer
         run: |
           # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
@@ -852,8 +929,8 @@ jobs:
     # Harte Pruefung (Hermes 20.11.2026, nach 100: 211 statt 75): Ein leerer Bericht (Marke "leer" oder Platzhalter
     # ohne Scan-Kennzahlen) schliesst nie, wenn das Repo laut git ls-files Quellen der Sprache hat. Der Job wird rot.
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
         with:
           path: berichte
         continue-on-error: true
@@ -931,6 +1008,233 @@ jobs:
           done <<< "${berichte}"
           echo "Bilanz: ${geladen} geladen, ${fehler} Fehler"
           [ "${fehler}" -eq 0 ] && [ "${geladen}" -gt 0 ]
+      # CodeRabbit-Befunde (Operator, 06.12.2026): DefectDojo hat keinen CodeRabbit-Parser. Das Skript
+      # scripts/coderabbit_nach_dojo.py (hier eingebettet, scripts/hub_einbetten.py) schreibt die Review-Kommentare der
+      # offenen PRs als "Generic Findings Import". Gleiche Regeln wie der Upload oben: reimport-scan, fester test_title
+      # je Engagement (= Repo), nur auf dem Standardbranch (Job-if), rot wenn nichts ankommt. close_old_findings=true
+      # gilt nur, weil das Skript bei jedem Lesefehler ohne Bericht endet: ein Fund faellt nur weg, wenn sein PR
+      # geschlossen wurde oder die Stelle im Diff ersetzt ist (outdated).
+      - name: CodeRabbit-Befunde nach DefectDojo laden
+        if: always()
+        env:
+          CR_REPO: ${{ inputs.coderabbit_repo }}
+          CR_TROCKEN: ${{ inputs.coderabbit_trockenlauf }}
+          GITHUB_TOKEN: ${{ secrets.CODERABBIT_GITHUB_TOKEN }}
+          DD_URL: ${{ secrets.DEFECTDOJO_URL }}
+          DD_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          PRODUKT: ${{ inputs.produkt }}
+          PRODUKT_TYP: ${{ inputs.produkt_typ }}
+          COMMIT: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -uo pipefail
+          [ -n "${CR_REPO:-}" ] || { echo "CodeRabbit: coderabbit_repo leer, aus"; exit 0; }
+          [ -n "${DD_URL:-}" ] && [ -n "${DD_TOKEN:-}" ] \
+            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_API_TOKEN fehlt"; exit 1; }
+          [ -n "${GITHUB_TOKEN:-}" ] || { echo "::error::CODERABBIT_GITHUB_TOKEN fehlt (Lesen auf PRs)"; exit 1; }
+          ENGAGEMENT="${CR_REPO##*/}"
+          cat > /tmp/coderabbit_nach_dojo.py <<'PY'
+          # >>> eingebettet: coderabbit-nach-dojo (scripts/hub_einbetten.py, nicht von Hand aendern)
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: LicenseRef-Seraph-Internal-1.0
+          # Copyright (c) 2026 Seraph IT GmbH
+          """CodeRabbit-Review-Befunde eines GitHub-Repos als "Generic Findings Import" fuer DefectDojo schreiben.
+
+          DefectDojo hat keinen CodeRabbit-Parser. Dieses Skript liest die Review-Kommentare des Autors coderabbitai
+          (GET /repos/<org>/<repo>/pulls/<n>/comments) und schreibt sie als JSON in das Format des Parsers
+          "Generic Findings Import". Der Upload per /api/v2/reimport-scan/ steht im Hub (.gitea/workflows/suite.yml,
+          Schritt "CodeRabbit-Befunde nach DefectDojo laden"). Das Skript ist dort eingebettet
+          (scripts/hub_einbetten.py), weil Service-Repos das private 106 nicht lesen duerfen.
+
+              coderabbit_nach_dojo.py --repo warmbly/warmbly --ausgabe coderabbit-report.json      # alle offenen PRs
+              coderabbit_nach_dojo.py --repo warmbly/warmbly --pr 1350 --ausgabe bericht.json          # ein PR
+              coderabbit_nach_dojo.py --eingabe kommentare.json --ausgabe bericht.json             # ohne Netz (Test)
+
+          Exit 0 nur, wenn alles gelesen wurde. Ein Lesefehler (HTTP, JSON, Seitenlimit) ist Exit 1 und schreibt keinen
+          Bericht: ein halber Bericht wuerde mit close_old_findings=true Funde schliessen, die nur nicht gelesen wurden.
+          Das Token (GITHUB_TOKEN oder GH_TOKEN) braucht nur Lesen auf Pull Requests und kommt nie in die Ausgabe.
+          """
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          API = "https://api.github.com"
+          AUTOREN = {"coderabbitai", "coderabbitai[bot]"}
+          # CodeRabbit schreibt "**<icon> Minor** · **Kategorie** · **Quick win**". Schweregrad -> DefectDojo.
+          SCHWEREGRAD = {"critical": "Critical", "major": "High", "minor": "Medium", "trivial": "Low", "nitpick": "Low"}
+          SEITE = 100
+          MAX_SEITEN = 50
+
+
+          def _get(pfad: str, token: str):
+              anfrage = urllib.request.Request(  # nosec B310 - festes https://api.github.com, Pfad aus Repo und Zahl
+                  API + pfad, headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                                        **({"Authorization": f"Bearer {token}"} if token else {})})
+              with urllib.request.urlopen(anfrage, timeout=60) as r:  # nosec B310 - siehe oben
+                  return json.load(r)
+
+
+          def _alle_seiten(pfad: str, token: str) -> list:
+              trenner = "&" if "?" in pfad else "?"
+              ergebnis: list = []
+              for seite in range(1, MAX_SEITEN + 1):
+                  teil = _get(f"{pfad}{trenner}per_page={SEITE}&page={seite}", token)
+                  if not isinstance(teil, list):
+                      raise ValueError(f"{pfad}: Liste erwartet, bekommen {type(teil).__name__}")
+                  ergebnis.extend(teil)
+                  if len(teil) < SEITE:
+                      return ergebnis
+              raise ValueError(f"{pfad}: mehr als {MAX_SEITEN * SEITE} Eintraege, Bericht waere unvollstaendig")
+
+
+          def kommentare_holen(repo: str, prs: list[int] | None, token: str) -> list[dict]:
+              """Alle Review-Kommentare der PRs (Standard: alle offenen), je mit gesetztem Schluessel "_pr"."""
+              if not prs:
+                  prs = [p["number"] for p in _alle_seiten(f"/repos/{repo}/pulls?state=open", token)]
+              alle: list[dict] = []
+              for n in prs:
+                  for c in _alle_seiten(f"/repos/{repo}/pulls/{n}/comments", token):
+                      alle.append({**c, "_pr": n})
+              return alle
+
+
+          def _text(body: str) -> str:
+              """Kommentartext ohne Marke, Bild-Kopfzeile und HTML-Kommentare."""
+              t = re.sub(r"<!--.*?-->", "", body or "", flags=re.DOTALL)
+              return t.strip()
+
+
+          def schweregrad(body: str) -> str | None:
+              """Schweregrad aus der Kopfzeile. None, wenn keine erkennbar ist."""
+              kopf = _text(body).splitlines()[0] if _text(body) else ""
+              muster = r"\*\*(?:<picture>.*?</picture>\s*)?(Critical|Major|Minor|Trivial|Nitpick)\*\*"
+              m = re.search(muster, kopf, re.I | re.S)
+              return m.group(1).lower() if m else None
+
+
+          def titel(body: str) -> str:
+              """Erste fette Zeile nach der Kopfzeile ('**Reruns overwrite ...**'), sonst erste Textzeile."""
+              zeilen = [z.strip() for z in _text(body).splitlines() if z.strip()]
+              for z in zeilen[1:]:
+                  m = re.fullmatch(r"\*\*(.+?)\*\*", z)
+                  if m:
+                      return re.sub(r"`", "", m.group(1)).strip()[:480]
+              return (re.sub(r"[*`]", "", zeilen[-1]) if zeilen else "CodeRabbit-Befund")[:480]
+
+
+          def beschreibung(body: str) -> str:
+              """Text nach der Titelzeile, ohne Kopfzeile und ohne den eingeklappten HTML-Block (Prompt to fix)."""
+              t = _text(body).split("<details>", 1)[0]
+              zeilen = t.splitlines()[1:]
+              for i, z in enumerate(zeilen):
+                  if re.fullmatch(r"\s*\*\*(.+?)\*\*\s*", z):
+                      zeilen = zeilen[i + 1:]
+                      break
+              return "\n".join(zeilen).strip()
+
+
+          def befund(c: dict) -> dict | None:
+              """Ein Kommentar -> ein Fund. None: Fremde, Antworten, veraltete Stellen, Kommentare ohne Schweregrad."""
+              if (c.get("user") or {}).get("login") not in AUTOREN:
+                  return None
+              if c.get("in_reply_to_id"):
+                  return None
+              # line ist null, wenn der Diff die Stelle ersetzt hat (outdated): der Fund gilt als erledigt.
+              if c.get("line") is None:
+                  return None
+              grad = schweregrad(c.get("body", ""))
+              if grad is None:
+                  return None
+              f = {
+                  "title": titel(c["body"]),
+                  "description": beschreibung(c["body"]),
+                  "severity": SCHWEREGRAD[grad],
+                  "date": str(c.get("created_at", ""))[:10] or None,
+                  "file_path": c.get("path"),
+                  "line": int(c["line"]),
+                  "static_finding": True,
+                  "dynamic_finding": False,
+                  "active": True,
+                  "verified": False,
+                  # Stabil ueber Laeufe: gleicher Kommentar = gleicher Fund, ein behobener faellt weg.
+                  "unique_id_from_tool": str(c["id"]),
+                  "references": c.get("html_url", ""),
+                  "tags": ["coderabbit", f"pr-{c.get('_pr', c.get('pull_request_url', '').rsplit('/', 1)[-1])}"],
+              }
+              return {k: v for k, v in f.items() if v not in (None, "")}
+
+
+          def bericht(kommentare: list[dict]) -> dict:
+              funde = [f for f in map(befund, kommentare) if f]
+              funde.sort(key=lambda f: (f.get("file_path", ""), f.get("line", 0), f["unique_id_from_tool"]))
+              return {"findings": funde}
+
+
+          def main(argv=None) -> int:
+              p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+              p.add_argument("--repo", help="org/repo auf GitHub")
+              p.add_argument("--pr", type=int, action="append", help="PR-Nummer, mehrfach. Standard: alle offenen")
+              p.add_argument("--eingabe", help="Kommentare als JSON-Liste aus Datei statt GitHub (Tests, Trockenlauf)")
+              p.add_argument("--ausgabe", required=True)
+              a = p.parse_args(argv)
+              try:
+                  if a.eingabe:
+                      with open(a.eingabe, encoding="utf-8") as fh:
+                          kommentare = json.load(fh)
+                  elif a.repo and re.fullmatch(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+", a.repo):
+                      token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
+                      kommentare = kommentare_holen(a.repo, a.pr, token)
+                  else:
+                      print("::error::--repo org/repo oder --eingabe fehlt", file=sys.stderr)
+                      return 2
+                  ergebnis = bericht(kommentare)
+              except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+                  print(f"::error::CodeRabbit-Kommentare nicht vollstaendig gelesen: {type(e).__name__}: {e}",
+                        file=sys.stderr)
+                  return 1
+              with open(a.ausgabe, "w", encoding="utf-8", newline="\n") as fh:
+                  json.dump(ergebnis, fh, ensure_ascii=False, indent=1)
+              print(f"CodeRabbit: {len(kommentare)} Kommentare gelesen, {len(ergebnis['findings'])} Funde geschrieben")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          # <<< eingebettet: coderabbit-nach-dojo
+          PY
+          python3 /tmp/coderabbit_nach_dojo.py --repo "${CR_REPO}" --ausgabe coderabbit-report.json \
+            || { echo "::error::CodeRabbit-Befunde nicht gelesen, nichts hochgeladen"; exit 1; }
+          if [ "${CR_TROCKEN:-false}" = true ]; then
+            # Nur lesen: Parser, Produkt und Test muessen in DefectDojo bekannt sein, sonst legt der Upload sie neu an.
+            for abfrage in "test_types/ name=Generic Findings Import" "products/ name=${PRODUKT}" \
+              "engagements/ name=${ENGAGEMENT}" "tests/ title=CodeRabbit"; do
+              pfad="${abfrage%% *}"; filter="${abfrage#* }"
+              http=$(curl -sS -G -o /tmp/dd.json -w '%{http_code}' "${DD_URL}/api/v2/${pfad}" \
+                -H "Authorization: Token ${DD_TOKEN}" --data-urlencode "${filter}" --data-urlencode "limit=1") \
+                || http=000
+              echo "Trockenlauf GET ${pfad} ${filter}: HTTP ${http} Treffer=$(jq -r '.count // "?"' /tmp/dd.json)"
+              [ "${http}" = 200 ] || { echo "::error::Trockenlauf: ${pfad} HTTP ${http}"; exit 1; }
+            done
+            echo "Trockenlauf: $(jq '.findings | length' coderabbit-report.json) Funde, kein Upload"
+            exit 0
+          fi
+          http=$(curl -sS -o /tmp/dd.json -w '%{http_code}' -X POST "${DD_URL}/api/v2/reimport-scan/" \
+            -H "Authorization: Token ${DD_TOKEN}" \
+            -F "scan_type=Generic Findings Import" -F "file=@coderabbit-report.json" -F "auto_create_context=true" \
+            -F "product_type_name=${PRODUKT_TYP}" -F "product_name=${PRODUKT}" \
+            -F "engagement_name=${ENGAGEMENT}" -F "test_title=CodeRabbit" \
+            -F "minimum_severity=Info" -F "close_old_findings=true" -F "active=true" -F "verified=false" \
+            -F "branch_tag=${BRANCH}" -F "commit_hash=${COMMIT}") || http=000
+          if [ "${http}" = 200 ] || [ "${http}" = 201 ]; then
+            echo "CodeRabbit: HTTP ${http} test_id=$(jq -r '.test_id // "?"' /tmp/dd.json)"
+          else
+            echo "::error::CodeRabbit: DefectDojo HTTP ${http}"; head -c 600 /tmp/dd.json; echo; exit 1
+          fi
 
   upload-dependencytrack:
     name: SBOM → Dependency-Track
@@ -939,7 +1243,7 @@ jobs:
     needs: [sbom-syft]
     if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main')
     steps:
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
         with:
           name: sbom-cyclonedx
         continue-on-error: true
