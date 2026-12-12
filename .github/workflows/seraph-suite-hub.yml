@@ -467,6 +467,9 @@ jobs:
           # rendert Jinja Ansible-Vorlagen und Konfigurationsdateien (INI, YAML, systemd), kein HTML; autoescape wuerde
           # die Ausgabe verfaelschen (146 von 149 Funden am 10.12.2026). Im Code ausserhalb der Testordner feuert B701
           # weiter (106 tests/unit/test_hub_bandit_b701.py). Beide Berichte ergeben zusammen bandit-report.json.
+          # B108 in Tests: Testtexte, kein Laufzeitcode (Hermes 11.12.2026). "/tmp" und "/dev/shm" stehen dort nur
+          # in Asserts und Testdaten (54 von 56 Funden in tests/, Stichprobe 12 von 12 Fehlalarm). Im Code feuert
+          # B108 weiter.
           rc=0
           bandit -r . -f json -o bandit-code.json --severity-level medium \
             -x ./.git,./node_modules,./.venv,*/tests/*,*/test/* || rc=$?
@@ -474,7 +477,7 @@ jobs:
             -type d \( -name tests -o -name test \) -print -prune)
           rc2=0
           if [ "${#testordner[@]}" -gt 0 ]; then
-            bandit -r "${testordner[@]}" -f json -o bandit-tests.json --severity-level medium --skip B701 || rc2=$?
+            bandit -r "${testordner[@]}" -f json -o bandit-tests.json --severity-level medium --skip B701,B108 || rc2=$?
           else
             echo '{"results": [], "errors": [], "metrics": {"_totals": {"loc": 0}}}' > bandit-tests.json
           fi
@@ -738,6 +741,57 @@ jobs:
           else
             echo "::warning::Checkov: Exit ${rc} oder kein gueltiges JSON, DefectDojo schliesst nichts"
           fi
+      - name: CKV_SECRET_6 nachfiltern
+        if: always()
+        run: |
+          # Hermes 11.12.2026: CKV_SECRET_6 (Base64 High Entropy String) meldet Keeper-Pfade und Platzhalter. In den
+          # Repos ohne 6 vorne waren 180 Funde offen, kein echtes Geheimnis, 123 davon nach diesen drei Mustern.
+          # Der Filter greift nur bei CKV_SECRET_6 und prueft die Zeile im Checkout, nie den Dateinamen. Jeder
+          # verworfene Fund steht mit Datei, Zeile und Muster im Log. Ein Wert unter password:, token: oder *_secret:
+          # geht weiter an DefectDojo (106 tests/unit/test_hub_checkov_secret6.py).
+          [ -s checkov-report.json ] || { echo "Kein Checkov-Bericht, nichts zu filtern."; exit 0; }
+          python3 - <<'PY'
+          import json, re
+          MUSTER = [
+              ("keeper_path", re.compile(r"""^\s*(?:-\s*)?["']?[A-Za-z0-9_.-]*_keeper_path["']?\s*[:=]""")),
+              ("keeper_ordner", re.compile(r"""^\s*(?:-\s*)?["']?[A-Za-z0-9_.-]*_path["']?\s*:\s*["']?IT/""")),
+              ("platzhalter", re.compile(r"""[:=]\s*["']?__[A-Za-z0-9_]+__["']?\s*(?:#.*)?$""")),
+          ]
+          def zeile(fund):
+              pfad = (fund.get("repo_file_path") or fund.get("file_path") or "").lstrip("/").replace("\\", "/")
+              nr = (fund.get("file_line_range") or [0])[0]
+              if not isinstance(nr, int) or nr < 1:
+                  return pfad, nr, None
+              try:
+                  return pfad, nr, open(pfad, encoding="utf-8", errors="replace").read().splitlines()[nr - 1]
+              except (OSError, IndexError):
+                  return pfad, nr, None
+          bericht = json.load(open("checkov-report.json"))
+          verworfen = []
+          for teil in bericht if isinstance(bericht, list) else [bericht]:
+              res = teil.get("results") or {}
+              behalten = []
+              for fund in res.get("failed_checks") or []:
+                  regel = None
+                  if fund.get("check_id") == "CKV_SECRET_6":
+                      pfad, nr, text = zeile(fund)
+                      if text is not None:
+                          regel = next((n for n, m in MUSTER if m.search(text)), None)
+                  if regel:
+                      verworfen.append(f"{pfad}:{nr} {regel}")
+                  else:
+                      behalten.append(fund)
+              if "failed_checks" in res:
+                  weg = len(res["failed_checks"]) - len(behalten)
+                  res["failed_checks"] = behalten
+                  summe = teil.get("summary")
+                  if isinstance(summe, dict) and isinstance(summe.get("failed"), int):
+                      summe["failed"] -= weg
+          json.dump(bericht, open("checkov-report.json", "w"))
+          print(f"CKV_SECRET_6-Filter: {len(verworfen)} Funde verworfen (Keeper-Pfad, Keeper-Ordner, Platzhalter)")
+          for z in verworfen:
+              print("  verworfen:", z)
+          PY
       - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         if: always()
         with:
