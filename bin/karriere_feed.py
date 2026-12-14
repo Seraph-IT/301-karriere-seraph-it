@@ -23,9 +23,18 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
+
+
+def _urlopen(req, *args, **kwargs):
+    """urlopen nur fuer http/https (B310): keine file:-, ftp:- oder data:-URLs."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError(f"nur http/https erlaubt: {url[:80]}")
+    return urllib.request.urlopen(req, *args, **kwargs)  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- Schema oben auf http/https begrenzt
 
 FEED_VERSION = 1
 MARKE = 'quelle: "erpnext-feed"'
@@ -122,7 +131,7 @@ def holen(url: str, timeout: int = 30) -> dict:
     if not url.startswith("https://"):
         raise FeedFehler("CAREER_FEED_URL muss mit https:// beginnen")
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "seraph-karriere-feed/1"})
-    with urllib.request.urlopen(req, timeout=timeout) as res:
+    with _urlopen(req, timeout=timeout) as res:
         body = json.loads(res.read().decode("utf-8"))
     return body.get("message", body) if isinstance(body, dict) else body
 
