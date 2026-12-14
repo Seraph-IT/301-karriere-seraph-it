@@ -5,7 +5,7 @@
   <div class="job-list">
     {{ range .Pages }}
     <div class="job-card">
-      <h2><a href="{{ .Permalink }}">{{ .Title }}</a></h2>
+      <h2><a href="{{ .Permalink }}">{{ .Title }}</a></h2>{{/* nosemgrep: generic.html-templates.security.var-in-href.var-in-href -- Hugo-Permalink, html/template maskiert href */}}
       <div class="job-meta">
         <span>{{ .Params.department }}</span>
         <span>{{ .Params.location }}</span>
