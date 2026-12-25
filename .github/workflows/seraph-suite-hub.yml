@@ -13,7 +13,10 @@
 # ("Unable to clone ... repository not found", Laeufe 18350 in 102 und 18395 in 422, 17.11.2026).
 #
 # Inhalt: Sicherheitsteil nach ADR-0002 (Gitleaks, Semgrep, Bandit, Trivy fs, Trivy config, Checkov, Syft;
-# eingebettete Semgrep-Regeln: scripts/hub_einbetten.py),
+# eingebettete Semgrep-Regeln: scripts/hub_einbetten.py), dazu seit 14.12.2026 nur als Bericht osv-scanner und
+# TruffleHog (immer) und je erkannter Sprache (Job sprachen, scripts/sprachen_erkennen.py): ShellCheck,
+# PSScriptAnalyzer, hadolint, gosec und govulncheck, cppcheck und flawfinder, cargo-audit, Psalm, SpotBugs mit
+# find-sec-bugs (nur mit jvm_build_befehl) und Security Code Scan (nur mit dotnet_projekt),
 # optional ein Qualitaetsteil (Befehle als Eingabe), Uploads nach DefectDojo und Dependency-Track nur auf main
 # und im Nachtlauf, und der Sammeljob `suite-ergebnis`.
 #
@@ -60,6 +63,18 @@ on:
       python_version:
         type: string
         default: "3.12"
+      jvm_build_befehl:
+        description: "Optional: Build fuer Java/Kotlin vor SpotBugs (z.B. mvn -B -DskipTests package). Leer = aus."
+        type: string
+        default: ""
+      dotnet_projekt:
+        description: "Optional: .sln oder .csproj fuer Security Code Scan (baut selbst). Leer = aus."
+        type: string
+        default: ""
+      lockpflicht_blockierend:
+        description: "Optional: ja = Python-Manifest ohne Lockfile macht den Job rot. Leer = nur Meldung."
+        type: string
+        default: ""
       produkt:
         description: "DefectDojo-Produkt (muss zum bestehenden Produkttyp passen)."
         type: string
@@ -80,7 +95,9 @@ on:
     secrets:
       DEFECTDOJO_URL:
         required: false
-      DEFECTDOJO_API_TOKEN:
+      # Eigenes Import-Konto svc-dd-hub-import (Writer nur auf dem Produkt der Hub-Eingabe produkt), nicht der alte
+      # gemeinsame DEFECTDOJO_API_TOKEN, den lesen alte PR-Koepfe mit der frueheren security.yml (Hermes 12.12.2026).
+      DEFECTDOJO_HUB_TOKEN:
         required: false
       DEPENDENCYTRACK_URL:
         required: false
@@ -114,8 +131,96 @@ jobs:
         run: |
           curl -sSfL -o /tmp/gitleaks.tar.gz \
             https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
+          # Pruefsumme aus gitleaks_8.28.0_checksums.txt der Release-Seite (Hermes 14.12.2026).
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  /tmp/gitleaks.tar.gz" \
+            | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
           gitleaks version
+      - name: Gitleaks-Basis des Hubs
+        run: |
+          # Hermes 14.12.2026: Keeper-UIDs hinter *_uid und Keeper-Feldnamen sind Adressen und Namen, keine
+          # Geheimnisse (14 Fehlalarme in DefectDojo). Die Basis erweitert die Standardregeln nur an generic-api-key.
+          # Quelle: 106 ci-templates/policies/gitleaks/seraph-basis.toml, Test: 106 tests/unit/test_gitleaks_basis.py.
+          # Pfad .seraph/gitleaks-basis.toml relativ zur Repo-Wurzel: gitleaks loest [extend] path relativ zum
+          # Arbeitsverzeichnis auf (gemessen mit 8.28.0), und die Scans hier laufen in der Repo-Wurzel. Derselbe Pfad
+          # liegt per suite_verteilen.py im Repo, damit lokale Laeufe ihn finden. Die Fassung des Hubs gewinnt.
+          mkdir -p .seraph
+          cat > .seraph/gitleaks-basis.toml <<'GITLEAKSBASIS'
+          # >>> eingebettet: gitleaks-basis (scripts/hub_einbetten.py, nicht von Hand aendern)
+          # SPDX-License-Identifier: LicenseRef-Seraph-Internal-1.0
+          # Gitleaks-Basis des Suite-Hubs (Hermes 14.12.2026).
+          #
+          # Der Hub (.gitea/workflows/suite.yml) legt diese Datei im Job unter .seraph/gitleaks-basis.toml ab.
+          # Repos ohne eigene .gitleaks.toml scannen damit. Eine eigene Datei bindet sie ein mit
+          #   [extend]
+          #   path = ".seraph/gitleaks-basis.toml"
+          # und behaelt ihre Regeln (scripts/suite_verteilen.py ergaenzt das). Eingebettet per
+          # scripts/hub_einbetten.py, denn die Service-Repos duerfen das private 106 nicht lesen.
+          #
+          # Warum: 14 Gitleaks-Funde in DefectDojo waren Keeper-UIDs und Keeper-Feldnamen (DefectDojo 1761, 1762, 1871,
+          # 2875, 3740 u. a.). Eine Keeper-UID ist eine Adresse auf einen Tresor-Eintrag und kein Geheimnis.
+          #
+          # Eng gehalten:
+          #   - Beide Ausnahmen haengen an der Regel generic-api-key ([[rules.allowlists]]). Gitleaks fuehrt sie mit der
+          #     Standardregel zusammen, Muster und Entropie bleiben. AWS-, GitHub-, Private-Key- und alle anderen Regeln
+          #     bleiben unveraendert. Ein globales [[allowlists]] mit targetRules griff mit gitleaks 8.28.0 und
+          #     useDefault nicht (gemessen 14.12.2026), deshalb die Ausnahme an der Regel.
+          #   - regexTarget "match" statt "line": geprueft wird nur der Treffer der Regel (Schluessel und Wert). Ein
+          #     zweiter Schluessel auf derselben Zeile bleibt ein eigener Treffer und feuert weiter.
+          #   - Keeper-UID: genau 22 Zeichen base64url direkt hinter einem Schluessel, der auf _uid endet (Gross- und
+          #     Kleinschreibung egal). Gleiches Muster wie 031 .gitleaks.toml (keeper-uid-allowlist).
+          #   - Keeper-Feldname: der Wert ist ein Bezeichner in snake_case aus Kleinbuchstaben und Ziffern, der das Wort
+          #     keeper als eigenes Glied enthaelt (z. B. snmpv3_keeper_auth_record). Ein echter Schluessel hat
+          #     Grossbuchstaben oder Sonderzeichen und faellt nicht darunter.
+          # Test: tests/gitleaks/test-gitleaks-rules.sh (feuert nicht, feuert weiter, Mutationsprobe in
+          # tests/unit/test_gitleaks_basis.py).
+          title = "Seraph Gitleaks-Basis (Hub)"
+
+          [extend]
+          useDefault = true
+
+          [[rules]]
+          id = "generic-api-key"
+
+          [[rules.allowlists]]
+          description = "Keeper-UID hinter *_uid (Adresse, kein Geheimnis)"
+          regexTarget = "match"
+          regexes = ['''(?i)_uid['"]?[ \t]{0,3}(?:=|:=|:|=>)[ \t]{0,5}['"]?[A-Za-z0-9_-]{22}(?:['"`;\s]|\\[nr]|$)''']
+
+          [[rules.allowlists]]
+          description = "Keeper-Feldname in snake_case (Name, kein Wert)"
+          regexTarget = "secret"
+          regexes = ['''^(?:[a-z0-9]+_)*keeper(?:_[a-z0-9]+)*$''']
+          # <<< eingebettet: gitleaks-basis
+          GITLEAKSBASIS
+          basis=".seraph/gitleaks-basis.toml"
+          zeile="[extend] mit path = \"${basis}\""
+          if [ ! -f .gitleaks.toml ]; then
+            echo "GITLEAKS_CONFIG=${PWD}/${basis}" >> "${GITHUB_ENV}"
+            echo "Keine eigene .gitleaks.toml: Basis des Hubs aktiv"
+            exit 0
+          fi
+          # Eigene Datei: sie gilt wie --config. Ohne jedes [extend] fehlen ihr Standardregeln und Basis: rot.
+          # Ein [extend], das nicht auf die Basis zeigt, bleibt eine Warnung, damit ein noch nicht neu verteiltes
+          # Repo nicht rot wird. useDefault = true allein stellt suite_verteilen.py um, anderes ueberschreibt es nicht.
+          echo "GITLEAKS_CONFIG=${PWD}/.gitleaks.toml" >> "${GITHUB_ENV}"
+          kopf='^[[:space:]]*\[extend\][[:space:]]*(#.*)?$'
+          if ! grep -Eq "${kopf}" .gitleaks.toml && ! grep -Eq '^[[:space:]]*extend[[:space:]]*=' .gitleaks.toml; then
+            echo "::error::.gitleaks.toml ohne [extend]: Standardregeln und Seraph-Basis fehlen." \
+              "Ergaenzen vor dem ersten [Abschnitt]: ${zeile} (oder neu verteilen: 106 scripts/suite_verteilen.py)"
+            exit 1
+          fi
+          # Muster ueber ENVIRON statt awk -v: -v wertet Backslashes aus und macht aus \[ ein [.
+          pfad=$(K="${kopf}" awk '$0 ~ ENVIRON["K"] {x=1; next} /^[[:space:]]*\[/ {x=0} x' .gitleaks.toml \
+            | sed -nE 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' | head -n 1 | sed -E 's/[[:space:]]*#.*$//' \
+            | tr -d "\"'")
+          if [ "${pfad}" = "${basis}" ]; then
+            echo "Eigene .gitleaks.toml erweitert die Basis des Hubs (${basis})"
+          else
+            echo "::warning::.gitleaks.toml: [extend] zeigt nicht auf die Seraph-Basis (path = '${pfad}')." \
+              "Keeper-Ausnahmen der Basis fehlen. Erwartet: ${zeile} (ersetzt useDefault = true, die Basis enthaelt" \
+              "die Standardregeln; beides zusammen lehnt gitleaks ab)"
+          fi
       - name: Arbeitsverzeichnis nicht leer
         run: |
           # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
@@ -148,7 +253,21 @@ jobs:
             ausschluss=" -1"
           fi
           echo "Pruefbereich: HEAD${ausschluss}"
-          gitleaks git --no-banner --redact "--log-opts=HEAD${ausschluss}" --exit-code 1 .
+          rc=0
+          gitleaks git --no-banner --redact "--log-opts=HEAD${ausschluss}" --exit-code 1 \
+            --report-format json --report-path gitleaks-neu.json . || rc=$?
+          # Fundliste im Log (Hermes 23.12.2026): Regel, Datei, Zeile und Commit, damit niemand lokal nachpruefen
+          # muss. Nie Secret, Match, Autor oder E-Mail. Test: tests/unit/scripts/test_gitleaks_fundliste.py.
+          if [ -s gitleaks-neu.json ] && jq -e 'type == "array"' gitleaks-neu.json > /dev/null 2>&1; then
+            echo "Funde: $(jq length gitleaks-neu.json)"
+            kopf='"::error file=\(.File),line=\(.StartLine)::gitleaks \(.RuleID): '
+            rest='\(.File):\(.StartLine), Commit \(.Commit[0:12])"'
+            jq -r ".[] | ${kopf}${rest}" gitleaks-neu.json
+          elif [ "${rc}" -ne 0 ]; then
+            echo "::error::gitleaks endete mit Exit ${rc} ohne lesbaren Bericht"
+          fi
+          rm -f gitleaks-neu.json
+          exit "${rc}"
       - name: Repo-eigene Gitleaks-Regeltests
         run: |
           # Viele Repos pruefen ihre .gitleaks.toml (Keeper-UID-Allowlist, Muster feuern, nur HEAD) mit diesem Skript
@@ -194,10 +313,11 @@ jobs:
       run:
         shell: bash
     env:
-      # Schalter (Hermes 25.11.2026): die ERROR-Regeln aus javascript-seraph laufen die ersten 7 Tage nach dem Rollout
-      # nur als Bericht. Danach die echten Funde je Repo zaehlen, Hermes vorlegen, erst dann "ja".
-      # "ja" blockiert nur NEUE Funde der Stufe ERROR gegenueber main (--baseline-commit), nie den Bestand.
-      SERAPH_REGELN_BLOCKIEREN: "nein"
+      # Schalter (Hermes 25.11.2026): die ERROR-Regeln aus javascript-seraph liefen die ersten Wochen nur als Bericht.
+      # "ja" seit Hermes 06.12.2026 nach der Gegenprobe (106 #91): Bestand der Stufe ERROR (js-konto-ohne-2fa) 0 in
+      # allen JS/TS-Repos, die 217 WARNING-Funde blockieren nicht. "ja" blockiert nur NEUE Funde der Stufe ERROR
+      # gegenueber main (--baseline-commit), nie den Bestand.
+      SERAPH_REGELN_BLOCKIEREN: "ja"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -309,6 +429,49 @@ jobs:
             konf+=(--config p/javascript --config p/typescript)
             seraph_js=ja
             echo "JS/TS im Repo: p/javascript, p/typescript und javascript-seraph aktiv"
+            # Express-Regeln nur mit express-Abhaengigkeit (Hermes 06.12.2026): in Frappe-JS liefen sie in Timeouts
+            # (420: 13 .js, 1 .ts). Erkennung ueber package.json und Lockfiles im Repo, keine Repo-Liste.
+            if python3 - <<'EXPRESS'
+          import re, subprocess, sys
+          muster = {"package.json": r'"express"\s*:', "npm-shrinkwrap.json": r'"(node_modules/)?express"\s*:',
+                    "package-lock.json": r'"(node_modules/)?express"\s*:', "yarn.lock": r'^"?express@',
+                    "pnpm-lock.yaml": r"^\s+/?express[@:]"}
+          aus = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+          for pfad in filter(None, aus.decode("utf-8", "replace").split("\0")):
+              m = muster.get(pfad.rsplit("/", 1)[-1])
+              if not m or "/node_modules/" in "/" + pfad:
+                  continue
+              try:
+                  text = open(pfad, encoding="utf-8", errors="replace").read()
+              except OSError:
+                  continue
+              if re.search(m, text, re.M):
+                  print("express-Abhaengigkeit in", pfad)
+                  sys.exit(1)
+          sys.exit(0)
+          EXPRESS
+            then
+              # Regel-IDs der Pakete aus der Registry; ist sie nicht lesbar, bleibt alles aktiv.
+              mapfile -t express_regeln < <(python3 - p/r2c-security-audit p/secrets p/owasp-top-ten p/javascript \
+                p/typescript <<'EXPRESSIDS'
+          import os, re, sys, urllib.request
+          basis = os.environ.get("SEMGREP_PAKETE_URL", "https://semgrep.dev/c/")
+          ids = set()
+          for paket in sys.argv[1:]:
+              try:
+                  with urllib.request.urlopen(basis + paket, timeout=60) as f:  # nosec B310 - feste https-Basis
+                      text = f.read().decode("utf-8", "replace")
+              except Exception as e:  # noqa: BLE001
+                  print(f"::warning::{paket} nicht lesbar ({e}), Express-Regeln bleiben aktiv", file=sys.stderr)
+                  sys.exit(0)
+              ids |= set(re.findall(r"^\s*-?\s*id:\s*['\"]?(javascript\.express\.[\w.-]+)", text, re.M))
+          if ids:
+              print("\n".join(sorted(ids)))
+          EXPRESSIDS
+              )
+              for r in "${express_regeln[@]}"; do konf+=(--exclude-rule "${r}"); done
+              echo "Keine express-Abhaengigkeit: ${#express_regeln[@]} Express-Regeln ausgenommen"
+            fi
           fi
           semgrep scan "${konf[@]}" --metrics=off --json --output semgrep-report.json --quiet . || rc=$?
           test -s semgrep-report.json
@@ -801,6 +964,1800 @@ jobs:
             checkov-report.json.vollstaendig
 
   # ------------------------------------------------------------------
+  # Spracherkennung (Operator 14.12.2026): schaltet die sprachgebundenen Pruefer ein
+  # ------------------------------------------------------------------
+  # Eingebettet aus scripts/sprachen_erkennen.py (scripts/hub_einbetten.py). Das Artefakt sprachen enthaelt
+  # sprachen.json im Format 1 (Kopf des Skripts). Jeder Pruefer laedt es und liest nur seine Sprache.
+  sprachen:
+    name: Spracherkennung
+    runs-on: [self-hosted, gitea-runner]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - name: Sprachen erkennen
+        run: |
+          set -euo pipefail
+          cat > /tmp/sprachen_erkennen.py <<'PY'
+          # >>> eingebettet: sprachen-erkennen (scripts/hub_einbetten.py, nicht von Hand aendern)
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: LicenseRef-Seraph-Internal-1.0
+          # Copyright (c) 2026 Seraph IT GmbH
+          """Sprachen eines Repos erkennen (Dateiendungen, Shebang, Manifeste) und als JSON ausgeben.
+
+          Die Seraph-Suite (.gitea/workflows/suite.yml, Job `sprachen`) schaltet ihre sprachgebundenen Pruefer
+          hierueber ein. Das Skript ist dort eingebettet (scripts/hub_einbetten.py), weil Service-Repos das private 106
+          nicht lesen duerfen.
+          Andere Vorlagen (z.B. die sprachneutrale Fuzzing-Vorlage) duerfen es ebenso nutzen.
+
+              sprachen_erkennen.py                       # aktuelles Verzeichnis, JSON auf stdout
+              sprachen_erkennen.py --wurzel REPO --ausgabe sprachen.json
+
+          Ausgabeformat 1 (stabil; jede Aenderung, die bestehende Leser bricht, erhoeht "format"):
+
+              {
+                "format": 1,
+                "sprachen": ["c", "go", "shell"],          # erkannte Kennungen, sortiert
+                "je_sprache": {
+                  "go": {
+                    "dateien": ["cmd/main.go", ...],      # Quelltexte, relativ zur Wurzel, "/" als Trenner, sortiert
+                    "manifeste": ["go.mod", "tools/go.mod"],  # Manifest- und Build-Dateien der Sprache, sortiert
+                    "wurzeln": [".", "tools"]             # Verzeichnisse der Manifeste ("." = Wurzel), sortiert
+                  },
+                  ...
+                }
+              }
+
+          In "je_sprache" stehen genau die Kennungen aus "sprachen". Kennungen (fest, nur Kleinbuchstaben):
+              c, cpp, dockerfile, dotnet, go, java, javascript, kotlin, php, powershell, python, ruby, rust, shell,
+              terraform, typescript
+          Neue Kennungen duerfen dazukommen, ohne dass "format" steigt. Leser ueberspringen unbekannte Kennungen.
+
+          Regeln:
+          - Gelesen wird der Git-Index (git ls-files), sonst der Verzeichnisbaum. Symlinks zaehlen nicht.
+          - Ausgelassen werden Pfade mit einem dieser Ordner: .git, node_modules, vendor, testdata, .venv, venv,
+            __pycache__.
+          - Eine Sprache gilt als erkannt, wenn es mindestens einen Quelltext gibt oder ein Manifest, das sie festlegt
+            (go.mod, Cargo.toml, pom.xml, build.gradle[.kts], *.sln, *.csproj, *.vbproj, *.fsproj, composer.json,
+            package.json, pyproject.toml, setup.py, setup.cfg, Pipfile, requirements*.txt, Gemfile).
+          - C/C++: .c -> c; .cc .cpp .cxx .c++ .hpp .hh .hxx -> cpp; .h zaehlt zu cpp, wenn es cpp-Quelltexte
+            gibt, sonst zu c. CMakeLists.txt, Makefile, meson.build, configure.ac stehen als Manifest bei c und cpp,
+            erkennen aber allein nichts (Makefiles gibt es in fast jedem Repo).
+          - Java und Kotlin: .java bzw. .kt/.kts (ohne *.gradle.kts). pom.xml und build.gradle[.kts] erkennen java nur,
+            wenn es keine Kotlin-Quelltexte gibt.
+          - shell: *.sh, *.bash und Dateien mit sh- oder bash-Shebang in der ersten Zeile.
+          - dockerfile: Dockerfile, Containerfile, Dockerfile.x, x.Dockerfile (ohne Quelltext-Endungen wie .go, .py).
+          Exit 0 bei Erfolg, 2 bei einem Lesefehler (dann keine Ausgabe).
+          """
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path, PurePosixPath
+
+          FORMAT = 1
+          AUSLASSEN = {".git", "node_modules", "vendor", "testdata", ".venv", "venv", "__pycache__"}
+          ENDUNGEN = {
+              ".c": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c++": "cpp", ".hpp": "cpp", ".hh": "cpp",
+              ".hxx": "cpp", ".cs": "dotnet", ".vb": "dotnet", ".fs": "dotnet", ".go": "go", ".java": "java",
+              ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript", ".kt": "kotlin",
+              ".kts": "kotlin", ".php": "php", ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+              ".py": "python", ".rb": "ruby", ".rs": "rust", ".sh": "shell", ".bash": "shell", ".tf": "terraform",
+              ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+          }
+          # Manifest -> (Sprachen, legt fest)
+          MANIFESTE = {
+              "go.mod": (("go",), True), "Cargo.toml": (("rust",), True), "Cargo.lock": (("rust",), False),
+              "pom.xml": (("java", "kotlin"), True), "build.gradle": (("java", "kotlin"), True),
+              "build.gradle.kts": (("java", "kotlin"), True), "settings.gradle": (("java", "kotlin"), False),
+              "settings.gradle.kts": (("java", "kotlin"), False), "composer.json": (("php",), True),
+              "composer.lock": (("php",), False), "package.json": (("javascript", "typescript"), True),
+              "tsconfig.json": (("typescript",), True), "pyproject.toml": (("python",), True),
+              "setup.py": (("python",), True),
+              "setup.cfg": (("python",), True), "Pipfile": (("python",), True), "Gemfile": (("ruby",), True),
+              "CMakeLists.txt": (("c", "cpp"), False), "Makefile": (("c", "cpp"), False),
+              "makefile": (("c", "cpp"), False), "GNUmakefile": (("c", "cpp"), False),
+              "meson.build": (("c", "cpp"), False), "configure.ac": (("c", "cpp"), False),
+          }
+          DOTNET_PROJEKT = {".sln", ".csproj", ".vbproj", ".fsproj"}
+          ANFORDERUNGEN = re.compile(r"requirements[\w.-]*\.txt")
+          SHEBANG = re.compile(rb"#!\s*(?:/usr)?/bin/(?:env\s+)?(?:ba)?sh\b")
+          DOCKERFILE = re.compile(r"(?i)^(?:(?:docker|container)file(?:[._-].*)?|.+\.(?:docker|container)file)$")
+          KEIN_DOCKERFILE = {".go", ".py", ".js", ".ts", ".rs", ".java", ".rb", ".sh", ".md", ".txt", ".json", ".yml",
+                             ".yaml"}
+
+
+          def dateien_lesen(wurzel: Path) -> list[str]:
+              """Pfade relativ zur Wurzel: Git-Index, wenn die Wurzel ein Git-Arbeitsbaum ist, sonst der Baum."""
+              r = subprocess.run(["git", "-C", str(wurzel), "ls-files", "-z"], capture_output=True, check=False)
+              if r.returncode == 0:
+                  # Nicht als UTF-8 lesbare Namen werden zu U+FFFD und fallen unten weg (Datei gibt es so nicht).
+                  return [p.decode("utf-8", "replace") for p in r.stdout.split(b"\0") if p]
+              return [p.relative_to(wurzel).as_posix() for p in wurzel.rglob("*") if p.is_file()]
+
+
+          def _erste_zeile(p: Path) -> bytes:
+              try:
+                  with p.open("rb") as fh:
+                      return fh.readline(200)
+              except OSError:
+                  return b""
+
+
+          def erkennen(wurzel: Path, pfade: list[str]) -> dict:
+              quellen: dict[str, set[str]] = {}
+              manifeste: dict[str, set[str]] = {}
+              festgelegt: set[str] = set()
+              header: list[str] = []
+              for pfad in pfade:
+                  rel = PurePosixPath(pfad)
+                  if AUSLASSEN.intersection(rel.parts[:-1]):
+                      continue
+                  p = wurzel / pfad
+                  if p.is_symlink() or not p.is_file():
+                      continue
+                  name, endung = rel.name, rel.suffix.lower()
+                  if name.endswith(".gradle.kts"):
+                      endung = ""
+                  if name in MANIFESTE or endung in DOTNET_PROJEKT or ANFORDERUNGEN.fullmatch(name):
+                      if endung in DOTNET_PROJEKT:
+                          sprachen, legt_fest, kennung = ("dotnet",), True, ".dotnet"
+                      elif name in MANIFESTE:
+                          (sprachen, legt_fest), kennung = MANIFESTE[name], name
+                      else:
+                          sprachen, legt_fest, kennung = ("python",), True, "setup.py"
+                      for s in sprachen:
+                          manifeste.setdefault(s, set()).add(pfad)
+                      if legt_fest:
+                          festgelegt.add(kennung)
+                  if endung == ".h":
+                      header.append(pfad)
+                  elif endung in ENDUNGEN:
+                      quellen.setdefault(ENDUNGEN[endung], set()).add(pfad)
+                  elif DOCKERFILE.match(name) and endung not in KEIN_DOCKERFILE:
+                      quellen.setdefault("dockerfile", set()).add(pfad)
+                  elif SHEBANG.match(_erste_zeile(p)):
+                      quellen.setdefault("shell", set()).add(pfad)
+              if header:
+                  quellen.setdefault("cpp" if quellen.get("cpp") else "c", set()).update(header)
+              erkannt = {s for s, d in quellen.items() if d}
+              regeln = {"go.mod": "go", "Cargo.toml": "rust", "composer.json": "php", "package.json": "javascript",
+                        "tsconfig.json": "typescript", "pyproject.toml": "python", "setup.py": "python",
+                        "setup.cfg": "python", "Pipfile": "python", "Gemfile": "ruby", ".dotnet": "dotnet"}
+              erkannt |= {regeln[m] for m in festgelegt if m in regeln}
+              if any(m.startswith(("pom.xml", "build.gradle")) for m in festgelegt) and "kotlin" not in erkannt:
+                  erkannt.add("java")
+              je = {}
+              for s in sorted(erkannt):
+                  m = sorted(manifeste.get(s, set()))
+                  je[s] = {"dateien": sorted(quellen.get(s, set())), "manifeste": m,
+                           "wurzeln": sorted({str(PurePosixPath(x).parent) for x in m})}
+              return {"format": FORMAT, "sprachen": sorted(erkannt), "je_sprache": je}
+
+
+          def main(argv=None) -> int:
+              a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+              a.add_argument("--wurzel", default=".")
+              a.add_argument("--ausgabe", help="Datei statt stdout")
+              args = a.parse_args(argv)
+              wurzel = Path(args.wurzel)
+              try:
+                  ergebnis = erkennen(wurzel, dateien_lesen(wurzel))
+              except OSError as e:
+                  print(f"::error::Spracherkennung: {e}", file=sys.stderr)
+                  return 2
+              text = json.dumps(ergebnis, ensure_ascii=False, indent=1) + "\n"
+              if args.ausgabe:
+                  Path(args.ausgabe).write_text(text, encoding="utf-8", newline="\n")
+                  print("Sprachen:", ", ".join(ergebnis["sprachen"]) or "keine")
+              else:
+                  sys.stdout.write(text)
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          # <<< eingebettet: sprachen-erkennen
+          PY
+          python3 /tmp/sprachen_erkennen.py --ausgabe sprachen.json
+          jq -e '.format == 1 and (.sprachen | type == "array")' sprachen.json > /dev/null \
+            || { echo "::error::Spracherkennung: sprachen.json ungueltig"; exit 1; }
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with:
+          name: sprachen
+          path: sprachen.json
+
+  # ------------------------------------------------------------------
+  # Weitere Pruefer (Operator 14.12.2026): nur Bericht nach DefectDojo
+  # ------------------------------------------------------------------
+  # Gemeinsame Regeln der sechs Jobs bis sbom-syft (Test: tests/unit/scripts/test_suite_weitere_pruefer.py):
+  #   - Jeder Job sucht selbst per git ls-files, ob das Repo passende Dateien hat. Ohne Dateien endet er gruen mit
+  #     Hinweis, schreibt einen leeren Bericht und die Marke "nicht-zutreffend". Der Upload laedt dann nichts.
+  #   - Funde machen nie rot. Rot wird ein Job nur, wenn das Werkzeug abbricht, die Installation scheitert oder der
+  #     Bericht kein gueltiges JSON ist. Ein Zeitlimit ist eine Warnung: Bericht ohne Marke, DefectDojo schliesst
+  #     nichts.
+  #   - Werkzeuge mit Version und sha256 aus dem Release (bzw. der PowerShell Gallery), Eingaben nur ueber env.
+  #   - Nichts verlaesst das Haus ausser Downloads: TruffleHog ohne Verifikation (sie meldet sich mit gefundenen
+  #     Zugangsdaten bei den Hosts aus dem Fund an), osv-scanner mit lokaler Datenbank (keine Paketnamen an osv.dev).
+  #   - timeout-minutes sind geschaetzt (Installation plus Zeitlimit des Laufs), noch nicht gemessen.
+  sast-shellcheck:
+    name: SAST (ShellCheck)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: shell
+          FELD: dateien
+          LISTE: /tmp/shellcheck-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install ShellCheck v0.12.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/shellcheck-dateien ] || { echo "Keine Shell-Skripte, keine Installation."; exit 0; }
+          v=0.12.0
+          tgz="shellcheck-v${v}.linux.x86_64.tar.gz"
+          sha=11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::ShellCheck: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o "/tmp/${tgz}" "https://github.com/koalaman/shellcheck/releases/download/v${v}/${tgz}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::ShellCheck-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/${tgz}" | sha256sum -c --quiet - \
+            || { echo "::error::ShellCheck-Pruefsumme passt nicht"; exit 1; }
+          mkdir -p /tmp/shellcheck-paket
+          tar -xzf "/tmp/${tgz}" -C /tmp/shellcheck-paket "shellcheck-v${v}/shellcheck"
+          install -m 0755 "/tmp/shellcheck-paket/shellcheck-v${v}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
+      - name: Run ShellCheck
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/shellcheck-dateien ]; then
+            echo "Keine Shell-Skripte (*.sh, *.bash, sh- oder bash-Shebang): nichts zu pruefen."
+            echo '{"findings": []}' > shellcheck-report.json
+            echo nicht-zutreffend > shellcheck-report.json.vollstaendig
+            exit 0
+          fi
+          mapfile -d '' dateien < /tmp/shellcheck-dateien
+          rc=0
+          shellcheck -f json1 -S style "${dateien[@]}" > shellcheck-roh.json || rc=$?
+          # Exit 1 heisst Funde und bleibt gruen. 2 bis 4: Datei nicht lesbar, Optionen falsch, Abbruch.
+          [ "${rc}" -le 1 ] || { echo "::error::ShellCheck endete mit Exit ${rc}"; exit 1; }
+          jq -e '.comments | type == "array"' shellcheck-roh.json > /dev/null \
+            || { echo "::error::ShellCheck: Bericht ist kein gueltiges JSON"; exit 1; }
+          # DefectDojo hat keinen ShellCheck-Parser: Generic Findings Import. unique_id_from_tool wie beim
+          # Semgrep-Fingerprint aus Regel, Pfad, Quelltext der Zeile und laufender Nummer, ohne Zeilennummer.
+          python3 - <<'PY'
+          import hashlib, json
+          from collections import Counter
+          from pathlib import Path
+          stufe = {"error": "Medium", "warning": "Low", "info": "Info", "style": "Info"}
+          gesehen, funde = Counter(), []
+          for c in json.load(open("shellcheck-roh.json"))["comments"]:
+              datei, zeile, code = str(c["file"]), int(c["line"]), f"SC{c['code']}"
+              try:
+                  text = Path(datei).read_text(encoding="utf-8", errors="replace").splitlines()[zeile - 1].strip()
+              except (OSError, IndexError):
+                  text = ""
+              k = (code, datei, text)
+              gesehen[k] += 1
+              funde.append({
+                  "title": f"{code}: {c['message']}"[:480], "severity": stufe.get(c.get("level"), "Info"),
+                  "description": f"{c['message']}\n\n{datei}:{zeile} (ShellCheck {c.get('level')})",
+                  "file_path": datei, "line": zeile, "vuln_id_from_tool": code,
+                  "unique_id_from_tool": hashlib.sha256(json.dumps([*k, gesehen[k]]).encode()).hexdigest(),
+                  "references": f"https://www.shellcheck.net/wiki/{code}",
+                  "static_finding": True, "dynamic_finding": False})
+          json.dump({"findings": funde}, open("shellcheck-report.json", "w"), ensure_ascii=False)
+          print("ShellCheck:", len(funde), "Funde")
+          PY
+          echo ja > shellcheck-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: shellcheck-report
+          path: |
+            shellcheck-report.json
+            shellcheck-report.json.vollstaendig
+
+  sast-psscriptanalyzer:
+    name: SAST (PSScriptAnalyzer)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 15
+    env:
+      # pwsh meldet sich sonst beim Start bei Microsoft (Telemetrie, Update-Pruefung).
+      POWERSHELL_TELEMETRY_OPTOUT: "1"
+      POWERSHELL_UPDATECHECK: "Off"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: powershell
+          FELD: dateien
+          LISTE: /tmp/pssa-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install pwsh 7.7.1 und PSScriptAnalyzer 1.25.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/pssa-dateien ] || { echo "Keine PowerShell-Dateien, keine Installation."; exit 0; }
+          v=7.7.1
+          tgz="powershell-${v}-linux-x64.tar.gz"
+          sha=a65a8c81e51dbc4d4f492c737b0a0c635444107748bfb470b04819932dde79eb
+          # PSScriptAnalyzer als nupkg aus der PowerShell Gallery, sha256 gegen deren SHA512 geprueft (14.12.2026).
+          m=1.25.0
+          msha=14e634c828eb98efb9f40b2918ba90f139ed5eccdf663a2a747736d996995d60
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::pwsh: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o "/tmp/${tgz}" "https://github.com/PowerShell/PowerShell/releases/download/v${v}/${tgz}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::pwsh-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/${tgz}" | sha256sum -c --quiet - \
+            || { echo "::error::pwsh-Pruefsumme passt nicht"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/pssa.nupkg "https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/${m}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::PSScriptAnalyzer-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${msha}  /tmp/pssa.nupkg" | sha256sum -c --quiet - \
+            || { echo "::error::PSScriptAnalyzer-Pruefsumme passt nicht"; exit 1; }
+          mkdir -p /opt/pwsh "/opt/psmodule/PSScriptAnalyzer/${m}"
+          tar -xzf "/tmp/${tgz}" -C /opt/pwsh
+          chmod 0755 /opt/pwsh/pwsh
+          ln -sf /opt/pwsh/pwsh /usr/local/bin/pwsh
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            /tmp/pssa.nupkg "/opt/psmodule/PSScriptAnalyzer/${m}"
+          pwsh -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+      - name: Run PSScriptAnalyzer
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/pssa-dateien ]; then
+            echo "Keine PowerShell-Dateien (*.ps1, *.psm1, *.psd1): nichts zu pruefen."
+            echo '{"findings": []}' > psscriptanalyzer-report.json
+            echo nicht-zutreffend > psscriptanalyzer-report.json.vollstaendig
+            exit 0
+          fi
+          cat > /tmp/pssa.ps1 <<'PS'
+          $ErrorActionPreference = 'Stop'
+          Import-Module /opt/psmodule/PSScriptAnalyzer/1.25.0/PSScriptAnalyzer.psd1
+          $basis = (Get-Location).Path
+          $dateien = [IO.File]::ReadAllText('/tmp/pssa-dateien').Split([char[]]@([char]0),
+                                                                       [StringSplitOptions]::RemoveEmptyEntries)
+          $funde = foreach ($d in $dateien) {
+              foreach ($r in Invoke-ScriptAnalyzer -Path (Join-Path $basis $d)) {
+                  [ordered]@{ rule = $r.RuleName; severity = $r.Severity.ToString(); line = $r.Line
+                              file = [IO.Path]::GetRelativePath($basis, $r.ScriptPath).Replace('\', '/')
+                              message = $r.Message }
+              }
+          }
+          ConvertTo-Json -InputObject @($funde) -Depth 3 | Set-Content -Encoding utf8NoBOM pssa-roh.json
+          "PSScriptAnalyzer $((Get-Module PSScriptAnalyzer).Version): $($dateien.Count) Dateien"
+          PS
+          rc=0
+          pwsh -NoLogo -NoProfile -NonInteractive -File /tmp/pssa.ps1 || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::PSScriptAnalyzer endete mit Exit ${rc}"; exit 1; }
+          jq -e 'type == "array"' pssa-roh.json > /dev/null \
+            || { echo "::error::PSScriptAnalyzer: Bericht ist kein gueltiges JSON"; exit 1; }
+          # Generic Findings Import wie bei ShellCheck. ParseError ist ein Fund (Datei nicht lesbar), kein Abbruch.
+          python3 - <<'PY'
+          import hashlib, json
+          from collections import Counter
+          from pathlib import Path
+          stufe = {"Error": "High", "ParseError": "Medium", "Warning": "Medium", "Information": "Info"}
+          gesehen, funde = Counter(), []
+          for r in json.load(open("pssa-roh.json")):
+              datei, zeile, regel = str(r["file"]), int(r.get("line") or 0), str(r["rule"])
+              try:
+                  text = Path(datei).read_text(encoding="utf-8", errors="replace").splitlines()[zeile - 1].strip()
+              except (OSError, IndexError):
+                  text = ""
+              k = (regel, datei, text)
+              gesehen[k] += 1
+              funde.append({
+                  "title": f"{regel}: {r['message']}"[:480], "severity": stufe.get(r.get("severity"), "Info"),
+                  "description": f"{r['message']}\n\n{datei}:{zeile} (PSScriptAnalyzer {r.get('severity')})",
+                  "file_path": datei, "line": zeile, "vuln_id_from_tool": regel,
+                  "unique_id_from_tool": hashlib.sha256(json.dumps([*k, gesehen[k]]).encode()).hexdigest(),
+                  "static_finding": True, "dynamic_finding": False})
+          json.dump({"findings": funde}, open("psscriptanalyzer-report.json", "w"), ensure_ascii=False)
+          print("PSScriptAnalyzer:", len(funde), "Funde")
+          PY
+          echo ja > psscriptanalyzer-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: psscriptanalyzer-report
+          path: |
+            psscriptanalyzer-report.json
+            psscriptanalyzer-report.json.vollstaendig
+
+  iac-hadolint:
+    name: IaC (hadolint)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 10
+    # Trivy image (Bau des Images im Job) fehlt bewusst: Ein Bau braucht Docker im Job, oft Geheimnisse (Registry,
+    # Build-Args) und laedt fremde Basis-Images. Dockerfiles prueft iac-trivy-config schon mit (DS-Regeln, ab HIGH).
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: dockerfile
+          FELD: dateien
+          LISTE: /tmp/hadolint-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install hadolint v2.16.1
+        run: |
+          set -euo pipefail
+          [ -s /tmp/hadolint-dateien ] || { echo "Keine Dockerfiles, keine Installation."; exit 0; }
+          v=2.16.1
+          sha=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::hadolint: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/hadolint "https://github.com/hadolint/hadolint/releases/download/v${v}/hadolint-linux-x86_64" \
+            || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::hadolint-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/hadolint" | sha256sum -c --quiet - \
+            || { echo "::error::hadolint-Pruefsumme passt nicht"; exit 1; }
+          install -m 0755 /tmp/hadolint /usr/local/bin/hadolint
+          hadolint --version
+      - name: Run hadolint
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/hadolint-dateien ]; then
+            echo "Keine Dockerfiles oder Containerfiles: nichts zu pruefen."
+            echo '[]' > hadolint-report.json
+            echo nicht-zutreffend > hadolint-report.json.vollstaendig
+            exit 0
+          fi
+          mapfile -d '' dateien < /tmp/hadolint-dateien
+          rc=0
+          # --no-fail: Funde sind Exit 0. Jeder andere Exit ist ein Abbruch (Datei weg, Konfiguration kaputt).
+          # Eine .hadolint.yaml im Repo gilt (ignorierte Regeln, vertraute Registries).
+          hadolint --no-fail -f json "${dateien[@]}" > hadolint-report.json || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::hadolint endete mit Exit ${rc}"; exit 1; }
+          jq -e 'type == "array"' hadolint-report.json > /dev/null \
+            || { echo "::error::hadolint: Bericht ist kein gueltiges JSON"; exit 1; }
+          echo "hadolint: $(jq length hadolint-report.json) Funde in ${#dateien[@]} Dateien"
+          echo ja > hadolint-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: hadolint-report
+          path: |
+            hadolint-report.json
+            hadolint-report.json.vollstaendig
+
+  sca-lockpflicht:
+    name: Lockfile-Pflicht (Python)
+    runs-on: [self-hosted, gitea-runner]
+    timeout-minutes: 10
+    # Hermes 22.12.2026: Trivy fs und osv-scanner lesen Lockfiles, aber keine pyproject.toml. Ein Python-Manifest ohne
+    # Lockfile bleibt fuer beide unsichtbar (106 selbst: 21 Funde in starlette ungesehen). Der Job meldet je Manifest
+    # einen Fund (Generic Findings Import, Mittel) und wird nicht rot. Rot nur mit lockpflicht_blockierend=ja.
+    # Er braucht kein Werkzeug und keine Netzverbindung.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - name: Lockfile-Pflicht pruefen
+        env:
+          BLOCKIEREND: ${{ inputs.lockpflicht_blockierend }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import PurePosixPath as P
+          try:
+              import tomllib
+          except ImportError:
+              tomllib = None
+          # Pfadteile, unter denen Manifeste nicht zum Repo-Code gehoeren (Fremdcode, Testdaten, Archiv).
+          AUS = {"node_modules", "vendor", "testdata", "fixtures", "tests", "test", "archive", "site-packages",
+                 ".venv", "venv"}
+          MANIFEST = ("pyproject.toml", "setup.py", "setup.cfg")
+          LOCK = {"requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "pylock.toml"}
+          # uv-Arbeitsbereiche haben ein Lock an der Wurzel fuer alle Mitglieder.
+          WURZEL_LOCK = {"uv.lock", "pylock.toml"}
+          dateien = [d for d in subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+                     .stdout.decode("utf-8").split("\0") if d]
+          dateien = [d for d in dateien if not AUS & set(P(d).parts[:-1])]
+          je_ordner: dict[str, set[str]] = {}
+          for d in dateien:
+              ordner = str(P(d).parent)
+              je_ordner.setdefault(ordner, set()).add(P(d).name)
+          kandidaten = sorted(o for o, n in je_ordner.items() if n & set(MANIFEST))
+
+          def vorfahren(o: str):
+              p = P(o)
+              return [str(x) for x in p.parents] if o != "." else []
+
+          def hat_abhaengigkeiten(ordner: str, namen: set[str]) -> bool:
+              if "pyproject.toml" not in namen:
+                  return True  # setup.py und setup.cfg: nicht ohne Ausfuehrung lesbar, also gelten sie als abhaengig
+              if tomllib is None:
+                  return True
+              try:
+                  d = tomllib.loads(open(str(P(ordner) / "pyproject.toml"), encoding="utf-8").read())
+              except (OSError, ValueError):
+                  return True
+              if (d.get("project") or {}).get("dependencies"):
+                  return True
+              poetry = ((d.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+              if set(poetry) - {"python"}:
+                  return True
+              # Nur Werkzeugeinstellungen, oder dynamische Abhaengigkeiten: dynamic zaehlt als abhaengig.
+              return "dependencies" in ((d.get("project") or {}).get("dynamic") or [])
+
+          funde = []
+          for o in kandidaten:
+              namen = je_ordner[o]
+              nur_setup = not ("pyproject.toml" in namen)
+              # setup.py oder setup.cfg unter dem Ordner eines anderen Manifests sind Paketmetadaten desselben Projekts.
+              if nur_setup and any(v in kandidaten for v in vorfahren(o)):
+                  continue
+              if not hat_abhaengigkeiten(o, namen):
+                  continue
+              if namen & LOCK:
+                  continue
+              if any(je_ordner.get(v, set()) & WURZEL_LOCK for v in vorfahren(o)):
+                  continue
+              manifest = next(m for m in MANIFEST if m in namen)
+              pfad = manifest if o == "." else f"{o}/{manifest}"
+              funde.append({
+                  "title": f"Lockfile fehlt: {pfad}",
+                  "severity": "Medium",
+                  "description": (f"{pfad} deklariert Python-Abhaengigkeiten, aber im Ordner liegt kein Lockfile "
+                                  "(requirements.txt, poetry.lock, uv.lock, Pipfile.lock, pdm.lock). Trivy fs und "
+                                  "osv-scanner lesen keine pyproject.toml und setup.py: bekannte Luecken in den "
+                                  "Paketen bleiben unsichtbar. Abhilfe: Lockfile mit Hashes erzeugen und mit dem "
+                                  "Manifest einchecken, z. B. pip-compile --generate-hashes (siehe "
+                                  "scripts/lock-erneuern.sh in 106-devsecops)."),
+                  "file_path": pfad, "line": 1, "vuln_id_from_tool": "LOCKFILE-FEHLT",
+                  "unique_id_from_tool": hashlib.sha256(f"lockpflicht:{pfad}".encode()).hexdigest(),
+                  "static_finding": True, "dynamic_finding": False,
+              })
+          json.dump({"findings": funde}, open("lockpflicht-report.json", "w", encoding="utf-8"), indent=1)
+          # Marke immer "ja": auch ein leerer Bericht ist vollstaendig und schliesst behobene Funde im Reimport.
+          open("lockpflicht-report.json.vollstaendig", "w", encoding="utf-8").write("ja\n")
+          print(f"Lockfile-Pflicht: {len(kandidaten)} Manifeste geprueft, {len(funde)} ohne Lockfile")
+          for f in funde:
+              print(f"::warning file={f['file_path']}::{f['title']}")
+          if funde and os.environ.get("BLOCKIEREND", "") == "ja":
+              print("::error::lockpflicht_blockierend=ja: Manifest ohne Lockfile")
+              sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: lockpflicht-report
+          path: |
+            lockpflicht-report.json
+            lockpflicht-report.json.vollstaendig
+
+  sca-osv:
+    name: SCA (osv-scanner)
+    runs-on: [self-hosted, gitea-runner]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install osv-scanner v2.7.1
+        run: |
+          set -euo pipefail
+          v=2.7.1
+          sha=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::osv-scanner: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/osv-scanner \
+            "https://github.com/google/osv-scanner/releases/download/v${v}/osv-scanner_linux_amd64" \
+            || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::osv-scanner-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/osv-scanner" | sha256sum -c --quiet - \
+            || { echo "::error::osv-scanner-Pruefsumme passt nicht"; exit 1; }
+          install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+          osv-scanner --version
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - name: Run osv-scanner
+        env:
+          OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: /tmp/osv-db
+        run: |
+          # Zweite Quelle neben Trivy fs, laeuft wie Trivy in jedem Repo. Abfrage nur gegen die lokale Datenbank:
+          # --download-offline-databases laedt die Datenbank je Oekosystem (PyPI, npm ...), Paketnamen und Versionen
+          # gehen nicht an api.osv.dev. --no-resolve und --no-call-analysis: kein deps.dev, kein Bau.
+          # Ohne Netz liefert derselbe Lauf mit Cache dieselben Funde (Probe 14.12.2026, unshare -n).
+          set -uo pipefail
+          rc=0
+          timeout 900 osv-scanner scan source -r --offline-vulnerabilities --download-offline-databases \
+            --no-resolve --no-call-analysis=all --allow-no-lockfiles \
+            --format json --output-file osv-report.json . > osv.log 2>&1 || rc=$?
+          cat osv.log
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::osv-scanner: Zeitlimit 15 min (meist Datenbank-Download), DefectDojo schliesst nichts"
+            echo '{"results": []}' > osv-report.json
+            exit 0
+          fi
+          # Exit 1 heisst Funde und bleibt gruen. 127 (Fehler) und alles andere ist ein Abbruch.
+          [ "${rc}" -le 1 ] || { echo "::error::osv-scanner endete mit Exit ${rc}"; exit 1; }
+          jq -e '.results | type == "array"' osv-report.json > /dev/null \
+            || { echo "::error::osv-scanner: Bericht fehlt oder ist kein gueltiges JSON"; exit 1; }
+          # Pfade relativ zum Repo: osv-scanner schreibt den absoluten Pfad des Runners, der je Lauf wechselt.
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("osv-report.json"))
+          basis = os.getcwd().rstrip("/") + "/"
+          for r in d["results"]:
+              q = r.get("source") or {}
+              if str(q.get("path", "")).startswith(basis):
+                  q["path"] = q["path"][len(basis):]
+          json.dump(d, open("osv-report.json", "w"))
+          n = sum(len(p.get("vulnerabilities") or []) for r in d["results"] for p in r.get("packages") or [])
+          print("osv-scanner:", len(d["results"]), "Quellen,", n, "Funde")
+          PY
+          echo ja > osv-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: osv-report
+          path: |
+            osv-report.json
+            osv-report.json.vollstaendig
+
+  secrets-trufflehog:
+    name: Secrets (TruffleHog)
+    runs-on: [self-hosted, gitea-runner]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Install TruffleHog v3.100.1
+        run: |
+          set -euo pipefail
+          v=3.100.1
+          tgz="trufflehog_${v}_linux_amd64.tar.gz"
+          sha=b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::TruffleHog: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o "/tmp/${tgz}" "https://github.com/trufflesecurity/trufflehog/releases/download/v${v}/${tgz}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::TruffleHog-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/${tgz}" | sha256sum -c --quiet - \
+            || { echo "::error::TruffleHog-Pruefsumme passt nicht"; exit 1; }
+          tar -xzf "/tmp/${tgz}" -C /usr/local/bin trufflehog
+          trufflehog --version
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - name: Run TruffleHog
+        run: |
+          # Historie ab HEAD, wie Gitleaks (Org-Regel: kein Scan ueber alle Refs). --no-verification statt
+          # --only-verified: die Verifikation sendet jeden Kandidaten an seinen Dienst und meldet sich bei URI-,
+          # Datenbank- und FTP-Funden mit den gefundenen Zugangsdaten am Host aus dem Fund an, auch an internen.
+          # Mit --no-verification liefert --only-verified nichts (Probe 14.12.2026). --no-update: keine
+          # Update-Pruefung bei GitHub. Damit ist jeder Fund unverifiziert und geht als Info nach DefectDojo (unten).
+          set -uo pipefail
+          rc=0
+          timeout 900 trufflehog git file://. --branch HEAD --no-update --no-verification --json \
+            > trufflehog-roh.json 2> trufflehog.log || rc=$?
+          tail -n 5 trufflehog.log
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]; then
+            echo "::error::TruffleHog endete mit Exit ${rc}"; exit 1
+          fi
+          # Den Geheimwert (Raw, RawV2, SecretParts) ersetzt ein sha256: Artefakt und DefectDojo sehen nur, wo der
+          # Fund steht, wie bei gitleaks --redact. Redacted (z.B. die AWS-Schluessel-ID) bleibt.
+          # Schwere (Hermes 18.12.2026, SEC-00004 bis SEC-00028: 25 Critical, alle unverifiziert und Fehlalarme):
+          # nur ein verifizierter Fund ist Critical. Er geht als "Trufflehog Scan" nach DefectDojo (Parser 2.40:
+          # Verified -> Critical) und ueber den Router als P1-Ticket. Ein unverifizierter Fund geht als Info in
+          # einen eigenen Bericht (Generic Findings Import) und erzeugt kein Ticket. Der Trufflehog-Scan-Bericht
+          # enthaelt damit nur Verifiziertes; sein Reimport schliesst die alten unverifizierten Funde.
+          ZEITLIMIT=$([ "${rc}" -eq 124 ] && echo ja || echo nein) python3 - <<'PY'
+          import hashlib, json, os, sys
+          SCHWERE_UNVERIFIZIERT = "Info"
+          def weg(w):
+              return "sha256:" + hashlib.sha256(json.dumps(w, sort_keys=True).encode()).hexdigest()
+          def ort(f):
+              daten = (f.get("SourceMetadata") or {}).get("Data") or {}
+              quelle = next(iter(daten.values()), {}) if isinstance(daten, dict) and daten else {}
+              return quelle if isinstance(quelle, dict) else {}
+          def info(f):
+              o, det = ort(f), str(f.get("DetectorName") or "unbekannt")
+              datei, zeile, commit = str(o.get("file") or ""), int(o.get("line") or 0), str(o.get("commit") or "")
+              schluessel = json.dumps([det, datei, zeile, commit, f.get("Raw"), f.get("RawV2")], sort_keys=True)
+              return {
+                  "title": f"TruffleHog unverifiziert: {det} in {datei}"[:250],
+                  "severity": SCHWERE_UNVERIFIZIERT,
+                  "description": "\n".join([
+                      f"Detektor: {det}", f"Datei: {datei}:{zeile}", f"Commit: {commit}",
+                      f"Redacted: {f.get('Redacted') or ''}",
+                      "Unverifiziert: die Suite laeuft mit --no-verification. Kein Ticket; nur ein verifizierter"
+                      " Fund ist Critical."]),
+                  "file_path": datei, "line": zeile, "cwe": 798,
+                  "unique_id_from_tool": hashlib.sha256(schluessel.encode()).hexdigest(),
+                  "static_finding": True, "dynamic_finding": False,
+              }
+          verifiziert, unverifiziert, kaputt = [], [], 0
+          for z in open("trufflehog-roh.json", encoding="utf-8", errors="replace"):
+              if not z.strip():
+                  continue
+              try:
+                  f = json.loads(z)
+              except json.JSONDecodeError:
+                  kaputt += 1
+                  continue
+              if not isinstance(f, dict) or "DetectorName" not in f:
+                  continue
+              for k in ("Raw", "RawV2", "SecretParts"):
+                  if f.get(k):
+                      f[k] = weg(f[k])
+              if f.get("Verified") is True:
+                  verifiziert.append(json.dumps(f, ensure_ascii=False))
+              else:
+                  unverifiziert.append(info(f))
+          open("trufflehog-report.json", "w", encoding="utf-8").write("".join(z + "\n" for z in verifiziert))
+          json.dump({"findings": unverifiziert}, open("trufflehog-unverifiziert-report.json", "w", encoding="utf-8"),
+                    ensure_ascii=False)
+          print("TruffleHog:", len(verifiziert), "verifiziert (Critical),", len(unverifiziert),
+                "unverifiziert (Info),", kaputt, "unlesbare Zeilen")
+          if os.environ["ZEITLIMIT"] == "ja":
+              print("::warning::TruffleHog: Zeitlimit 15 min, Bericht unvollstaendig, DefectDojo schliesst nichts")
+          elif kaputt:
+              sys.exit(f"TruffleHog: {kaputt} Zeilen kein JSON")
+          else:
+              open("trufflehog-report.json.vollstaendig", "w").write("ja\n")
+              open("trufflehog-unverifiziert-report.json.vollstaendig", "w").write("ja\n")
+          PY
+          rm -f trufflehog-roh.json
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: trufflehog-report
+          path: |
+            trufflehog-report.json
+            trufflehog-report.json.vollstaendig
+            trufflehog-unverifiziert-report.json
+            trufflehog-unverifiziert-report.json.vollstaendig
+
+  sast-gosec:
+    name: SAST (gosec)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 30
+    env:
+      # Module aus dem Haus nie ueber proxy.golang.org oder sum.golang.org (Name verliesse das Haus).
+      GOPRIVATE: "*.seraph-it.de,seraph-it.de,*.seraph.internal"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: go
+          FELD: wurzeln
+          LISTE: /tmp/gosec-module
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install Go 1.27.5 und gosec v2.30.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/gosec-module ] || { echo "Kein go.mod, keine Installation."; exit 0; }
+          g=1.27.5
+          gsha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+          v=2.30.0
+          tgz="gosec_${v}_linux_amd64.tar.gz"
+          sha=3fcce2c4e802ff4169217874602a7df355e9a37bcb6ffaa34b08f3d5f336cdfb
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::gosec: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/go.tgz "https://go.dev/dl/go${g}.linux-amd64.tar.gz" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::Go-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${gsha}  /tmp/go.tgz" | sha256sum -c --quiet - || { echo "::error::Go-Pruefsumme passt nicht"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o "/tmp/${tgz}" "https://github.com/securego/gosec/releases/download/v${v}/${tgz}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::gosec-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/${tgz}" | sha256sum -c --quiet - \
+            || { echo "::error::gosec-Pruefsumme passt nicht"; exit 1; }
+          rm -rf /usr/local/go
+          tar -xzf /tmp/go.tgz -C /usr/local
+          tar -xzf "/tmp/${tgz}" -C /usr/local/bin gosec
+          /usr/local/go/bin/go version
+          gosec -version
+      - name: Run gosec
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/gosec-module ]; then
+            echo "Kein go.mod im Repo: nichts zu pruefen."
+            echo '{"Issues": [], "Stats": {}}' > gosec-report.json
+            echo nicht-zutreffend > gosec-report.json.vollstaendig
+            exit 0
+          fi
+          export PATH="/usr/local/go/bin:${PATH}"
+          mapfile -d '' module < /tmp/gosec-module
+          rc=0; i=0
+          for m in "${module[@]}"; do
+            i=$((i + 1))
+            # -no-fail: Funde sind Exit 0. Jeder andere Exit ist ein Abbruch.
+            ( cd "${m}" && timeout 900 gosec -no-fail -fmt=json -out="/tmp/gosec-${i}.json" ./... ) \
+              > "/tmp/gosec-${i}.log" 2>&1 || rc=$?
+            tail -n 3 "/tmp/gosec-${i}.log"
+            [ "${rc}" -eq 0 ] || break
+          done
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]; then echo "::error::gosec endete mit Exit ${rc}"; exit 1; fi
+          # Zusammenfuehren, Pfade relativ zum Repo. "Golang errors" (Paket nicht uebersetzbar, Abhaengigkeit
+          # fehlt) heisst: Bericht unvollstaendig, DefectDojo schliesst nichts.
+          ZEITLIMIT=$([ "${rc}" -eq 124 ] && echo ja || echo nein) ANZAHL="${i}" python3 - <<'PY'
+          import json, os, sys
+          basis = os.getcwd().rstrip("/") + "/"
+          rel = lambda p: p[len(basis):] if str(p).startswith(basis) else p
+          gesamt = {"Issues": [], "Golang errors": {}, "Stats": {"files": 0, "lines": 0, "nosec": 0, "found": 0}}
+          for i in range(1, int(os.environ["ANZAHL"]) + 1):
+              try:
+                  d = json.load(open(f"/tmp/gosec-{i}.json"))
+              except (OSError, json.JSONDecodeError) as e:
+                  if os.environ["ZEITLIMIT"] == "ja":
+                      continue
+                  sys.exit(f"gosec: Bericht {i} fehlt oder ist kein JSON ({e})")
+              for f in d.get("Issues") or []:
+                  f["file"] = rel(f.get("file", ""))
+                  gesamt["Issues"].append(f)
+              for p, fehler in (d.get("Golang errors") or {}).items():
+                  gesamt["Golang errors"][rel(p)] = fehler
+              for k, w in (d.get("Stats") or {}).items():
+                  gesamt["Stats"][k] = gesamt["Stats"].get(k, 0) + (w if isinstance(w, int) else 0)
+          json.dump(gesamt, open("gosec-report.json", "w"))
+          print("gosec:", len(gesamt["Issues"]), "Funde,", gesamt["Stats"]["files"], "Dateien,",
+                len(gesamt["Golang errors"]), "Pakete mit Uebersetzungsfehlern")
+          if os.environ["ZEITLIMIT"] == "ja":
+              print("::warning::gosec: Zeitlimit 15 min, Bericht unvollstaendig, DefectDojo schliesst nichts")
+          elif gesamt["Golang errors"]:
+              print("::warning::gosec: Uebersetzungsfehler (siehe Golang errors), DefectDojo schliesst nichts")
+          else:
+              open("gosec-report.json.vollstaendig", "w").write("ja\n")
+          PY
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: gosec-report
+          path: |
+            gosec-report.json
+            gosec-report.json.vollstaendig
+
+  sast-cppcheck:
+    name: SAST (cppcheck)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ inputs.python_version }}
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: c,cpp
+          FELD: dateien
+          LISTE: /tmp/cppcheck-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install cppcheck 2.22.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/cppcheck-dateien ] || { echo "Kein C/C++, keine Installation."; exit 0; }
+          # Rad cppcheck==1.5.3 von PyPI bringt cppcheck 2.22.0 als Programm mit. sha256 von PyPI (14.12.2026).
+          # --no-deps: die Python-Huelle braucht importlib_metadata, das Programm nicht. Aufruf direkt.
+          v=2.22.0
+          sha=89b1dd4ce004ae4cbd4d4479ef1ad3013cc32002715b78e2f6b30b9092707ed5
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::cppcheck: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          echo "cppcheck==1.5.3 --hash=sha256:${sha}" > /tmp/cppcheck-req.txt
+          rc=0
+          timeout 300 python -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
+            -r /tmp/cppcheck-req.txt || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::cppcheck-Installation fehlgeschlagen (pip Exit ${rc})"; exit 1; }
+          b="$(python -c 'import importlib.util as u, os; print(os.path.dirname(u.find_spec("cppcheck").origin))')"
+          ln -sf "${b}/Cppcheck/cppcheck" /usr/local/bin/cppcheck
+          [ "$(cppcheck --version)" = "Cppcheck ${v}" ] \
+            || { echo "::error::cppcheck: $(cppcheck --version) statt ${v}"; exit 1; }
+      - name: Run cppcheck
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/cppcheck-dateien ]; then
+            echo "Kein C/C++ (laut Spracherkennung): nichts zu pruefen."
+            echo '{"version": "2.1.0", "runs": []}' > cppcheck-report.json
+            echo nicht-zutreffend > cppcheck-report.json.vollstaendig
+            exit 0
+          fi
+          tr '\0' '\n' < /tmp/cppcheck-dateien > /tmp/cppcheck-liste
+          rc=0
+          # Ohne --error-exitcode: Funde sind Exit 0. Fehlende Header meldet cppcheck nicht (missingInclude aus).
+          timeout 900 cppcheck --enable=warning,style,performance,portability --inconclusive -q -j "$(nproc)" \
+            --output-format=sarif --output-file=cppcheck-report.json --file-list=/tmp/cppcheck-liste || rc=$?
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::cppcheck: Zeitlimit 15 min, DefectDojo schliesst nichts"
+            echo '{"version": "2.1.0", "runs": []}' > cppcheck-report.json
+            exit 0
+          fi
+          [ "${rc}" -eq 0 ] || { echo "::error::cppcheck endete mit Exit ${rc}"; exit 1; }
+          jq -e '.runs | type == "array"' cppcheck-report.json > /dev/null \
+            || { echo "::error::cppcheck: Bericht ist kein gueltiges SARIF"; exit 1; }
+          echo "cppcheck: $(jq '[.runs[].results | length] | add // 0' cppcheck-report.json) Funde"
+          echo ja > cppcheck-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: cppcheck-report
+          path: |
+            cppcheck-report.json
+            cppcheck-report.json.vollstaendig
+
+  sast-flawfinder:
+    name: SAST (flawfinder)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ inputs.python_version }}
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: c,cpp
+          FELD: dateien
+          LISTE: /tmp/flawfinder-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install flawfinder 2.0.20
+        run: |
+          set -euo pipefail
+          [ -s /tmp/flawfinder-dateien ] || { echo "Kein C/C++, keine Installation."; exit 0; }
+          v=2.0.20
+          sha=4388670f27574cc42fed6bdb3c2dee42d1c383404240f3f56c8c079cc3fee321
+          echo "flawfinder==${v} --hash=sha256:${sha}" > /tmp/flawfinder-req.txt
+          rc=0
+          timeout 300 python -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
+            -r /tmp/flawfinder-req.txt || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::flawfinder-Installation fehlgeschlagen (pip Exit ${rc})"; exit 1; }
+          [ "$(flawfinder --version)" = "${v}" ] \
+            || { echo "::error::flawfinder: $(flawfinder --version) statt ${v}"; exit 1; }
+      - name: Run flawfinder
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/flawfinder-dateien ]; then
+            echo "Kein C/C++ (laut Spracherkennung): nichts zu pruefen."
+            echo '{"version": "2.1.0", "runs": []}' > flawfinder-report.json
+            echo nicht-zutreffend > flawfinder-report.json.vollstaendig
+            exit 0
+          fi
+          mapfile -d '' dateien < /tmp/flawfinder-dateien
+          rc=0
+          # --falsepositive und --minlevel=2: ohne beides meldet flawfinder jede strlen- und char-Zeile.
+          timeout 900 flawfinder --sarif --falsepositive --minlevel=2 "${dateien[@]}" > flawfinder-report.json || rc=$?
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::flawfinder: Zeitlimit 15 min, DefectDojo schliesst nichts"
+            echo '{"version": "2.1.0", "runs": []}' > flawfinder-report.json
+            exit 0
+          fi
+          [ "${rc}" -eq 0 ] || { echo "::error::flawfinder endete mit Exit ${rc}"; exit 1; }
+          jq -e '.runs | type == "array"' flawfinder-report.json > /dev/null \
+            || { echo "::error::flawfinder: Bericht ist kein gueltiges SARIF"; exit 1; }
+          echo "flawfinder: $(jq '[.runs[].results | length] | add // 0' flawfinder-report.json) Funde"
+          echo ja > flawfinder-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: flawfinder-report
+          path: |
+            flawfinder-report.json
+            flawfinder-report.json.vollstaendig
+
+  sca-govulncheck:
+    name: SCA (govulncheck)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 40
+    env:
+      # Module aus dem Haus nie ueber proxy.golang.org oder sum.golang.org (Name verliesse das Haus).
+      GOPRIVATE: "*.seraph-it.de,seraph-it.de,*.seraph.internal"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: go
+          FELD: wurzeln
+          LISTE: /tmp/govulncheck-module
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install Go 1.27.5 und govulncheck v1.11.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/govulncheck-module ] || { echo "Kein Go-Modul (go.mod), keine Installation."; exit 0; }
+          g=1.27.5
+          gsha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+          # govulncheck per go install; Pruefsumme ist der h1-Hash des Moduls aus sum.golang.org (14.12.2026).
+          v=1.11.0
+          h1=h1:iRXbH7VKDQgmgSut6EX60AYCaBK9i5DWWe7jpwj7QWw=
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::govulncheck: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/go.tgz "https://go.dev/dl/go${g}.linux-amd64.tar.gz" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::Go-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${gsha}  /tmp/go.tgz" | sha256sum -c --quiet - || { echo "::error::Go-Pruefsumme passt nicht"; exit 1; }
+          rm -rf /usr/local/go
+          tar -xzf /tmp/go.tgz -C /usr/local
+          export PATH="/usr/local/go/bin:${PATH}"
+          summe="$(timeout 300 go mod download -json "golang.org/x/vuln@v${v}" | jq -r .Sum)" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::govulncheck-Download fehlgeschlagen (Exit ${rc})"; exit 1; }
+          [ "${summe}" = "${h1}" ] || { echo "::error::govulncheck-Pruefsumme passt nicht (${summe})"; exit 1; }
+          GOBIN=/usr/local/bin timeout 300 go install "golang.org/x/vuln/cmd/govulncheck@v${v}" \
+            || { echo "::error::govulncheck-Installation fehlgeschlagen"; exit 1; }
+          govulncheck -version | head -n 3
+      - name: Run govulncheck
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/govulncheck-module ]; then
+            echo "Kein Go-Modul (laut Spracherkennung): nichts zu pruefen."
+            echo '[]' > govulncheck-report.json
+            echo nicht-zutreffend > govulncheck-report.json.vollstaendig
+            exit 0
+          fi
+          export PATH="/usr/local/go/bin:${PATH}"
+          # Datenbank als Datei (vuln.go.dev/vulndb.zip): keine Modulnamen an vuln.go.dev. Probe 14.12.2026 ohne
+          # einen einzigen DNS-Aufruf im Lauf.
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/vulndb.zip https://vuln.go.dev/vulndb.zip || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::Go-Schwachstellendatenbank nicht geladen (curl Exit ${rc})"; exit 1; }
+          rm -rf /tmp/vulndb && mkdir /tmp/vulndb
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            /tmp/vulndb.zip /tmp/vulndb
+          mapfile -d '' module < /tmp/govulncheck-module
+          i=0; unvollstaendig=0
+          for m in "${module[@]}"; do
+            i=$((i + 1)); rc=0
+            ( cd "${m}" && timeout 900 govulncheck -db file:///tmp/vulndb -json ./... ) \
+              > "/tmp/govulncheck-${i}.json" 2> "/tmp/govulncheck-${i}.log" || rc=$?
+            tail -n 3 "/tmp/govulncheck-${i}.log"
+            # Exit ungleich 0 im JSON-Modus: Pakete nicht ladbar (Abhaengigkeit fehlt, privat) oder Zeitlimit.
+            # Das liegt am Repo, nicht am Werkzeug: Warnung, Bericht unvollstaendig.
+            if [ "${rc}" -eq 124 ]; then
+              echo "::warning::govulncheck ${m}: Zeitlimit 15 min, DefectDojo schliesst nichts"
+              echo '{"config": {}}' > "/tmp/govulncheck-${i}.json"
+              unvollstaendig=1
+            elif [ "${rc}" -ne 0 ]; then
+              echo "::warning::govulncheck ${m}: Exit ${rc}, Bericht unvollstaendig, DefectDojo schliesst nichts"
+              unvollstaendig=1
+            fi
+          done
+          # DefectDojo 2.40 (dojo/tools/govulncheck) erwartet eine JSON-Liste, govulncheck schreibt einen Strom.
+          # Gemeldet wird nur, was der Code erreicht (Fund mit Funktion im Pfad), alles andere meldet osv-scanner.
+          # aliases, imports und database_specific liest der Parser ohne Rueckfall: fehlen sie, fuellt sie der Schritt.
+          UNVOLLSTAENDIG="${unvollstaendig}" ANZAHL="${i}" python3 - <<'PY'
+          import json, os
+          dec = json.JSONDecoder()
+          osv, erreicht, rest = {}, set(), []
+          for i in range(1, int(os.environ["ANZAHL"]) + 1):
+              text = open(f"/tmp/govulncheck-{i}.json", encoding="utf-8").read()
+              # Jeder Lauf beginnt mit einem config-Objekt. Fehlt es, ist govulncheck selbst abgestuerzt.
+              if '"config"' not in text[:2000]:
+                  raise SystemExit("::error::govulncheck: kein Bericht (Absturz des Werkzeugs)")
+              pos = 0
+              while text[pos:].strip():
+                  pos += len(text[pos:]) - len(text[pos:].lstrip())
+                  o, n = dec.raw_decode(text, pos)
+                  pos = n
+                  if "osv" in o:
+                      osv[o["osv"]["id"]] = o
+                  elif "finding" in o:
+                      spur = o["finding"].get("trace") or [{}]
+                      if spur[0].get("function"):
+                          erreicht.add(o["finding"]["osv"])
+                      rest.append(o)
+          aus = []
+          for vid in sorted(erreicht & set(osv)):
+              e = osv[vid]["osv"]
+              e["aliases"] = e.get("aliases") or [vid]
+              e.pop("severity", None)
+              e["references"] = e.get("references") or []
+              e["database_specific"] = e.get("database_specific") or {"url": f"https://pkg.go.dev/vuln/{vid}"}
+              for a in e.get("affected") or [{}]:
+                  a.setdefault("ranges", [])
+                  spez = a.setdefault("ecosystem_specific", {})
+                  spez["imports"] = spez.get("imports") or [{"path": (a.get("package") or {}).get("name", ""),
+                                                             "symbols": []}]
+              aus.append(osv[vid])
+          aus += [f for f in rest if f["finding"]["osv"] in erreicht]
+          json.dump(aus, open("govulncheck-report.json", "w"))
+          print("govulncheck:", len(osv), "Eintraege im Umfeld,", len(erreicht), "vom Code erreicht")
+          if os.environ["UNVOLLSTAENDIG"] == "0":
+              open("govulncheck-report.json.vollstaendig", "w").write("ja\n")
+          PY
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: govulncheck-report
+          path: |
+            govulncheck-report.json
+            govulncheck-report.json.vollstaendig
+
+  sca-cargo-audit:
+    name: SCA (cargo-audit)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: rust
+          FELD: manifeste
+          LISTE: /tmp/cargo-manifeste
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Cargo.lock auswaehlen
+        run: |
+          # cargo-audit braucht Cargo.lock. Eine Bibliothek ohne Cargo.lock laesst sich ohne cargo und Netz nicht
+          # pruefen: dann nicht zutreffend mit Hinweis.
+          python3 - <<'PY'
+          from pathlib import PurePosixPath
+          alle = [p for p in open("/tmp/cargo-manifeste", "rb").read().decode("utf-8").split("\0") if p]
+          locks = [p for p in alle if PurePosixPath(p).name == "Cargo.lock"]
+          if alle and not locks:
+              print("::notice::Rust ohne Cargo.lock: cargo-audit prueft nichts (Cargo.lock einchecken)")
+          open("/tmp/cargo-locks", "wb").write(b"".join(p.encode("utf-8") + b"\0" for p in locks))
+          print("Cargo.lock:", len(locks))
+          PY
+      - name: Install cargo-audit v0.23.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/cargo-locks ] || { echo "Kein Cargo.lock, keine Installation."; exit 0; }
+          v=0.23.0
+          tgz="cargo-audit-x86_64-unknown-linux-musl-v${v}.tgz"
+          sha=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::cargo-audit: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o "/tmp/${tgz}" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${v}/${tgz}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::cargo-audit-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/${tgz}" | sha256sum -c --quiet - \
+            || { echo "::error::cargo-audit-Pruefsumme passt nicht"; exit 1; }
+          rm -rf /tmp/cargo-audit-paket && mkdir /tmp/cargo-audit-paket
+          tar -xzf "/tmp/${tgz}" -C /tmp/cargo-audit-paket/
+          install -m 0755 "/tmp/cargo-audit-paket/${tgz%.tgz}/cargo-audit" /usr/local/bin/cargo-audit
+          cargo-audit --version
+      - name: Run cargo-audit
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/cargo-locks ]; then
+            echo "Kein Cargo.lock (laut Spracherkennung): nichts zu pruefen."
+            echo '{"vulnerabilities": {"found": false, "count": 0, "list": []}}' > cargo-audit-report.json
+            echo nicht-zutreffend > cargo-audit-report.json.vollstaendig
+            exit 0
+          fi
+          # Die Advisory-Datenbank kommt per git von github.com/rustsec/advisory-db. Paketnamen gehen nicht hinaus
+          # (Probe 14.12.2026: ohne Netz mit --no-fetch dasselbe Ergebnis).
+          mapfile -d '' locks < /tmp/cargo-locks
+          i=0
+          for l in "${locks[@]}"; do
+            i=$((i + 1)); rc=0
+            timeout 600 cargo-audit audit --json --db /tmp/advisory-db --file "${l}" > "/tmp/cargo-audit-${i}.json" \
+              2> "/tmp/cargo-audit-${i}.log" || rc=$?
+            tail -n 3 "/tmp/cargo-audit-${i}.log"
+            if [ "${rc}" -eq 124 ]; then
+              echo "::warning::cargo-audit: Zeitlimit 10 min, DefectDojo schliesst nichts"
+              echo '{"vulnerabilities": {"found": false, "count": 0, "list": []}}' > cargo-audit-report.json
+              exit 0
+            fi
+            # Exit 1 heisst Funde und bleibt gruen. Jeder andere Exit ist ein Abbruch.
+            [ "${rc}" -le 1 ] || { echo "::error::cargo-audit ${l} endete mit Exit ${rc}"; exit 1; }
+          done
+          ANZAHL="${i}" python3 - <<'PY'
+          import json, os
+          liste = []
+          for i in range(1, int(os.environ["ANZAHL"]) + 1):
+              d = json.load(open(f"/tmp/cargo-audit-{i}.json", encoding="utf-8"))
+              liste += (d.get("vulnerabilities") or {}).get("list") or []
+          json.dump({"vulnerabilities": {"found": bool(liste), "count": len(liste), "list": liste}},
+                    open("cargo-audit-report.json", "w"))
+          print("cargo-audit:", len(liste), "Funde")
+          PY
+          echo ja > cargo-audit-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: cargo-audit-report
+          path: |
+            cargo-audit-report.json
+            cargo-audit-report.json.vollstaendig
+
+  sast-psalm:
+    name: SAST (Psalm Taint)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: php
+          FELD: dateien
+          LISTE: /tmp/psalm-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Install PHP und Psalm 7.39.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/psalm-dateien ] || { echo "Kein PHP, keine Installation."; exit 0; }
+          # PHP aus dem Ubuntu-Archiv des Runner-Images (apt prueft die Signatur). Eine feste Paketfassung wuerde mit
+          # jedem Sicherheitsupdate von Ubuntu verschwinden und die Suite rot machen. Psalm als phar mit sha256.
+          v=7.39.0
+          sha=c548f5a5d4ec93054669fcabff499194847e8bc9200b778bf58ecf4bc7dd9495
+          rc=0
+          export DEBIAN_FRONTEND=noninteractive
+          { timeout 300 apt-get update -qq && timeout 300 apt-get install -y -qq --no-install-recommends \
+              php-cli php-xml php-mbstring > /dev/null; } || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::PHP-Installation fehlgeschlagen (apt Exit ${rc})"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/psalm.phar "https://github.com/vimeo/psalm/releases/download/${v}/psalm.phar" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::Psalm-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/psalm.phar" | sha256sum -c --quiet - \
+            || { echo "::error::Psalm-Pruefsumme passt nicht"; exit 1; }
+          php -v | head -n 1
+          php /tmp/psalm.phar --version
+      - name: Run Psalm
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/psalm-dateien ]; then
+            echo "Kein PHP (laut Spracherkennung): nichts zu pruefen."
+            echo '{"version": "2.1.0", "runs": []}' > psalm-report.json
+            echo nicht-zutreffend > psalm-report.json.vollstaendig
+            exit 0
+          fi
+          # Psalm verlangt bei composer.json einen Composer-Autoloader. composer install hiesse fremde und private
+          # Pakete laden. Deshalb laeuft Psalm auf einer Kopie nur der PHP-Dateien, mit eigener Konfiguration und
+          # derselben Ordnerstruktur, damit die Pfade im Bericht stimmen.
+          rm -rf /tmp/psalm-kopie && mkdir -p /tmp/psalm-kopie
+          python3 - <<'PY'
+          import shutil
+          from pathlib import Path
+          for p in [p for p in open("/tmp/psalm-dateien", "rb").read().decode("utf-8").split("\0") if p]:
+              ziel = Path("/tmp/psalm-kopie") / p
+              ziel.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(p, ziel)
+          PY
+          cat > /tmp/psalm.xml <<'XML'
+          <?xml version="1.0"?>
+          <psalm errorLevel="8" resolveFromConfigFile="false" findUnusedCode="false" findUnusedBaselineEntry="false">
+            <projectFiles><directory name="." /></projectFiles>
+          </psalm>
+          XML
+          rc=0
+          ( cd /tmp/psalm-kopie && timeout 900 php /tmp/psalm.phar --config=/tmp/psalm.xml --root=/tmp/psalm-kopie \
+              --no-cache --no-progress --taint-analysis --threads="$(nproc)" --report=/tmp/psalm.sarif ) \
+            > /tmp/psalm.log 2>&1 || rc=$?
+          tail -n 5 /tmp/psalm.log
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::Psalm: Zeitlimit 15 min, DefectDojo schliesst nichts"
+            echo '{"version": "2.1.0", "runs": []}' > psalm-report.json
+            exit 0
+          fi
+          # Exit 2 heisst Funde und bleibt gruen. 1 und alles andere ist ein Abbruch.
+          [ "${rc}" -eq 0 ] || [ "${rc}" -eq 2 ] || { echo "::error::Psalm endete mit Exit ${rc}"; exit 1; }
+          cp /tmp/psalm.sarif psalm-report.json 2> /dev/null \
+            || { echo "::error::Psalm: Bericht fehlt"; exit 1; }
+          jq -e '.runs | type == "array"' psalm-report.json > /dev/null \
+            || { echo "::error::Psalm: Bericht ist kein gueltiges SARIF"; exit 1; }
+          echo "Psalm: $(jq '[.runs[].results | length] | add // 0' psalm-report.json) Funde"
+          echo ja > psalm-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: psalm-report
+          path: |
+            psalm-report.json
+            psalm-report.json.vollstaendig
+
+  sast-spotbugs:
+    name: SAST (SpotBugs + find-sec-bugs)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: java,kotlin
+          FELD: dateien
+          LISTE: /tmp/spotbugs-dateien
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Build-Befehl pruefen
+        env:
+          BEFEHL: ${{ inputs.jvm_build_befehl }}
+        run: |
+          # SpotBugs prueft Bytecode und braucht deshalb einen Build. Wie gebaut wird (Maven, Gradle, Profile, private
+          # Repositories), weiss nur das Repo: Eingabe jvm_build_befehl, Standard leer = aus.
+          if [ -s /tmp/spotbugs-dateien ] && [ -z "${BEFEHL}" ]; then
+            echo "::notice::Java/Kotlin im Repo, aber jvm_build_befehl leer: SpotBugs aus"
+            : > /tmp/spotbugs-dateien
+          fi
+      - name: Install JDK 21 und SpotBugs 4.10.5 mit find-sec-bugs 1.14.0
+        run: |
+          set -euo pipefail
+          [ -s /tmp/spotbugs-dateien ] || { echo "SpotBugs aus oder kein Java/Kotlin, keine Installation."; exit 0; }
+          j=21.0.13.1_2
+          jsha=bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
+          v=4.10.5
+          sha=cce3244900cc215ccd9f5a8db29ed9468fc47824faf662f4fad005343d96007e
+          f=1.14.0
+          fsha=6fa340344fa433ff46c2985dab1010e8bc739f9395c983594a5240095e92abc8
+          fjar="findsecbugs-plugin-${f}.jar"
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::SpotBugs: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          u="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-${j/_/%2B}"
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 -o /tmp/jdk.tgz \
+            "${u}/OpenJDK21U-jdk_x64_linux_hotspot_${j}.tar.gz" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::JDK-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${jsha}  /tmp/jdk.tgz" | sha256sum -c --quiet - \
+            || { echo "::error::JDK-Pruefsumme passt nicht"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/spotbugs.tgz "https://github.com/spotbugs/spotbugs/releases/download/${v}/spotbugs-${v}.tgz" \
+            || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::SpotBugs-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/spotbugs.tgz" | sha256sum -c --quiet - \
+            || { echo "::error::SpotBugs-Pruefsumme passt nicht"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/findsecbugs.jar \
+            "https://repo1.maven.org/maven2/com/h3xstream/findsecbugs/findsecbugs-plugin/${f}/${fjar}" || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::find-sec-bugs-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${fsha}  /tmp/findsecbugs.jar" | sha256sum -c --quiet - \
+            || { echo "::error::find-sec-bugs-Pruefsumme passt nicht"; exit 1; }
+          mkdir -p /opt/jdk /opt/spotbugs
+          tar -xzf /tmp/jdk.tgz -C /opt/jdk --strip-components=1
+          tar -xzf /tmp/spotbugs.tgz -C /opt/spotbugs --strip-components=1
+          /opt/jdk/bin/java -version
+          JAVA_HOME=/opt/jdk /opt/spotbugs/bin/spotbugs -textui -version
+      - name: Run SpotBugs
+        env:
+          BEFEHL: ${{ inputs.jvm_build_befehl }}
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/spotbugs-dateien ]; then
+            echo "SpotBugs aus (kein Java/Kotlin oder jvm_build_befehl leer): nichts zu pruefen."
+            echo '<BugCollection/>' > spotbugs-report.xml
+            echo nicht-zutreffend > spotbugs-report.xml.vollstaendig
+            exit 0
+          fi
+          export JAVA_HOME=/opt/jdk PATH="/opt/jdk/bin:${PATH}"
+          rc=0
+          timeout 1200 bash -euo pipefail -c "${BEFEHL}" || rc=$?
+          if [ "${rc}" -ne 0 ]; then
+            # Der Build ist Sache des Repos, kein Absturz des Werkzeugs: Warnung, nichts geprueft.
+            echo "::warning::SpotBugs: jvm_build_befehl endete mit Exit ${rc}, nichts geprueft," \
+              "DefectDojo schliesst nichts"
+            echo '<BugCollection/>' > spotbugs-report.xml
+            exit 0
+          fi
+          mapfile -t klassen < <(find . \( -path ./.git -o -path '*/node_modules' \) -prune -o -type d \
+            \( -path '*/target/classes' -o -path '*/build/classes/java/main' -o -path '*/build/classes/kotlin/main' \) \
+            -print)
+          if [ "${#klassen[@]}" -eq 0 ]; then
+            echo "::warning::SpotBugs: nach dem Build keine Klassen (target/classes, build/classes/*/main) gefunden"
+            echo '<BugCollection/>' > spotbugs-report.xml
+            exit 0
+          fi
+          timeout 1200 /opt/spotbugs/bin/spotbugs -textui -effort:max -low -xml:withMessages \
+            -pluginList /tmp/findsecbugs.jar -output spotbugs-report.xml "${klassen[@]}" || rc=$?
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::SpotBugs: Zeitlimit 20 min, DefectDojo schliesst nichts"
+            echo '<BugCollection/>' > spotbugs-report.xml
+            exit 0
+          fi
+          [ "${rc}" -eq 0 ] || { echo "::error::SpotBugs endete mit Exit ${rc}"; exit 1; }
+          python3 -c 'import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot();
+          print("SpotBugs:", len(r.findall("BugInstance")), "Funde")' spotbugs-report.xml \
+            || { echo "::error::SpotBugs: Bericht ist kein gueltiges XML"; exit 1; }
+          echo ja > spotbugs-report.xml.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: spotbugs-report
+          path: |
+            spotbugs-report.xml
+            spotbugs-report.xml.vollstaendig
+
+  sast-security-code-scan:
+    name: SAST (Security Code Scan)
+    runs-on: [self-hosted, gitea-runner]
+    needs: [sprachen]
+    timeout-minutes: 45
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_ROOT: /opt/dotnet
+      # security-scan 5.6.7 ist fuer net6.0 gebaut; das SDK 8 fuehrt es ueber Roll-Forward aus.
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          # Hermes 17.11.: ein leerer Arbeitsbereich laesst Scanner ueber 0 Dateien gruen laufen (609 Lauf 16856).
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with:
+          name: sprachen
+          path: sprachen-erkennung
+      - name: Dateien aus der Spracherkennung
+        env:
+          SPRACHEN: dotnet
+          FELD: manifeste
+          LISTE: /tmp/scs-manifeste
+        run: |
+          # Liste aus dem Job sprachen (scripts/sprachen_erkennen.py, Format 1), NUL-getrennt.
+          python3 - <<'PY'
+          import json, os, shutil
+          d = json.load(open("sprachen-erkennung/sprachen.json", encoding="utf-8"))
+          if d.get("format") != 1:
+              raise SystemExit(f"Spracherkennung: Format {d.get('format')} statt 1")
+          sprachen, feld = os.environ["SPRACHEN"].split(","), os.environ["FELD"]
+          werte = sorted({w for s in sprachen for w in (d["je_sprache"].get(s) or {}).get(feld, [])})
+          with open(os.environ["LISTE"], "wb") as fh:
+              fh.write(b"".join(w.encode("utf-8") + b"\0" for w in werte))
+          shutil.rmtree("sprachen-erkennung")
+          print(f"{','.join(sprachen)} ({feld}): {len(werte)}")
+          PY
+      - name: Projekt pruefen
+        env:
+          PROJEKT: ${{ inputs.dotnet_projekt }}
+        run: |
+          # Security Code Scan laedt und uebersetzt das Projekt selbst (restore, Build). Welche Loesung und welche
+          # Paketquellen gelten, weiss nur das Repo: Eingabe dotnet_projekt, Standard leer = aus.
+          if [ -s /tmp/scs-manifeste ] && [ -z "${PROJEKT}" ]; then
+            echo "::notice::.NET im Repo, aber dotnet_projekt leer: Security Code Scan aus"
+            : > /tmp/scs-manifeste
+          fi
+          if [ -s /tmp/scs-manifeste ] && [ ! -f "${PROJEKT}" ]; then
+            echo "::error::dotnet_projekt ${PROJEKT} fehlt im Repo"; exit 1
+          fi
+      - name: Install .NET SDK 8.0.428 und Security Code Scan 5.6.7
+        run: |
+          set -euo pipefail
+          [ -s /tmp/scs-manifeste ] || { echo "Security Code Scan aus oder kein .NET, keine Installation."; exit 0; }
+          d=8.0.428
+          # sha512 aus der Release-Liste von Microsoft (release-metadata/8.0/releases.json), in zwei Haelften.
+          dsha=33212bb99a2bf003973d41106c7e8fe94208a12958ff601d4a476be379403c85
+          dsha="${dsha}a7dc9183a6ec64dfb44ded7102965be09f35add1758e68e9251bae7891d7b7bf"
+          v=5.6.7
+          sha=e2f0b5cdeef65c5a027506d9fe8ec23e8a03de12247532ecdffe51d140b4539d
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::.NET: Runner-Architektur $(uname -m) nicht vorgesehen"; exit 1; }
+          rc=0
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/dotnet.tgz "https://builds.dotnet.microsoft.com/dotnet/Sdk/${d}/dotnet-sdk-${d}-linux-x64.tar.gz" \
+            || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::.NET-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${dsha}  /tmp/dotnet.tgz" | sha512sum -c --quiet - \
+            || { echo "::error::.NET-Pruefsumme passt nicht"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            -o /tmp/scs.nupkg "https://api.nuget.org/v3-flatcontainer/security-scan/${v}/security-scan.${v}.nupkg" \
+            || rc=$?
+          [ "${rc}" -eq 0 ] || { echo "::error::Security-Code-Scan-Download fehlgeschlagen (curl Exit ${rc})"; exit 1; }
+          echo "${sha}  /tmp/scs.nupkg" | sha256sum -c --quiet - \
+            || { echo "::error::Security-Code-Scan-Pruefsumme passt nicht"; exit 1; }
+          mkdir -p /opt/dotnet /opt/scs
+          tar -xzf /tmp/dotnet.tgz -C /opt/dotnet
+          python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]);
+          [z.extract(n, sys.argv[2]) for n in z.namelist() if n.startswith("tools/net6.0/any/")]' \
+            /tmp/scs.nupkg /opt/scs
+          /opt/dotnet/dotnet --version
+      - name: Run Security Code Scan
+        env:
+          PROJEKT: ${{ inputs.dotnet_projekt }}
+        run: |
+          set -uo pipefail
+          if [ ! -s /tmp/scs-manifeste ]; then
+            echo "Security Code Scan aus (kein .NET oder dotnet_projekt leer): nichts zu pruefen."
+            echo '{"version": "2.1.0", "runs": []}' > scs-report.json
+            echo nicht-zutreffend > scs-report.json.vollstaendig
+            exit 0
+          fi
+          export PATH="/opt/dotnet:${PATH}"
+          rc=0
+          timeout 1800 dotnet /opt/scs/tools/net6.0/any/security-scan.dll "${PROJEKT}" --export=/tmp/scs.sarif \
+            > /tmp/scs.log 2>&1 || rc=$?
+          tail -n 10 /tmp/scs.log
+          if [ "${rc}" -eq 124 ]; then
+            echo "::warning::Security Code Scan: Zeitlimit 30 min, DefectDojo schliesst nichts"
+            echo '{"version": "2.1.0", "runs": []}' > scs-report.json
+            exit 0
+          fi
+          # Ohne --fail-any endet security-scan auch mit Funden mit 0. Jeder andere Exit ist ein Abbruch.
+          [ "${rc}" -eq 0 ] || { echo "::error::Security Code Scan endete mit Exit ${rc}"; exit 1; }
+          [ -f /tmp/scs.sarif ] || { echo "::error::Security Code Scan: Bericht fehlt"; exit 1; }
+          # security-scan schreibt absolute file://-Pfade des Runners. DefectDojo braucht Pfade relativ zum Repo.
+          python3 - <<'PY' || { echo "::error::Security Code Scan: Bericht ist kein gueltiges SARIF"; exit 1; }
+          import json, os
+          from urllib.parse import unquote, urlparse
+          wurzel = os.getcwd().rstrip("/") + "/"
+          d = json.load(open("/tmp/scs.sarif", encoding="utf-8-sig"))
+          for run in d.get("runs") or []:
+              for r in run.get("results") or []:
+                  for o in r.get("locations") or []:
+                      a = (o.get("physicalLocation") or {}).get("artifactLocation") or {}
+                      pfad = unquote(urlparse(a.get("uri", "")).path) if a.get("uri", "").startswith("file:") else ""
+                      if pfad.startswith(wurzel):
+                          a["uri"] = pfad[len(wurzel):]
+          json.dump(d, open("scs-report.json", "w", encoding="utf-8"))
+          PY
+          jq -e '.runs | type == "array"' scs-report.json > /dev/null \
+            || { echo "::error::Security Code Scan: Bericht ist kein gueltiges SARIF"; exit 1; }
+          echo "Security Code Scan: $(jq '[.runs[].results | length] | add // 0' scs-report.json) Funde"
+          echo ja > scs-report.json.vollstaendig
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: scs-report
+          path: |
+            scs-report.json
+            scs-report.json.vollstaendig
+
+  # ------------------------------------------------------------------
   # SBOM
   # ------------------------------------------------------------------
   sbom-syft:
@@ -970,7 +2927,10 @@ jobs:
     name: Findings → DefectDojo
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
-    needs: [secrets-gitleaks, sast-semgrep, sast-bandit, sca-trivy, iac-trivy-config, iac-checkov]
+    needs: [secrets-gitleaks, sast-semgrep, sast-bandit, sca-trivy, iac-trivy-config, iac-checkov,
+            sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, sca-lockpflicht, secrets-trufflehog,
+            sast-gosec, sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit, sast-psalm, sast-spotbugs,
+            sast-security-code-scan]
     # Standardbranch statt fest main (Hermes 25.11.2026, 301 laeuft auf master). Fehlt er im Ereignis: main.
     if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main')
     # reimport-scan mit close_old_findings=true: Funde eines Tests, die im neuen Bericht fehlen, werden mitigated.
@@ -982,6 +2942,9 @@ jobs:
     # neue Funde kommen an, geschlossen wird nichts.
     # Harte Pruefung (Hermes 20.11.2026, nach 100: 211 statt 75): Ein leerer Bericht (Marke "leer" oder Platzhalter
     # ohne Scan-Kennzahlen) schliesst nie, wenn das Repo laut git ls-files Quellen der Sprache hat. Der Job wird rot.
+    # Marke "nicht-zutreffend" (weitere Pruefer seit 14.12.2026): das Repo hat keine Dateien fuer den Pruefer, der
+    # Bericht wird nicht geladen. Parser nach DefectDojo 2.40 (dojo/tools/*/parser.py, get_scan_types): ShellCheck
+    # und PSScriptAnalyzer haben keinen eigenen und kommen als Generic Findings Import.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
@@ -992,7 +2955,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           DD_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DD_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DD_TOKEN: ${{ secrets.DEFECTDOJO_HUB_TOKEN }}
           PRODUKT: ${{ inputs.produkt }}
           PRODUKT_TYP: ${{ inputs.produkt_typ }}
           ENGAGEMENT: ${{ github.event.repository.name }}
@@ -1001,7 +2964,7 @@ jobs:
         run: |
           set -uo pipefail
           [ -n "${DD_URL:-}" ] && [ -n "${DD_TOKEN:-}" ] \
-            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_API_TOKEN fehlt"; exit 1; }
+            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_HUB_TOKEN fehlt"; exit 1; }
           berichte="
           semgrep-report.json|Semgrep JSON Report|Semgrep|sast-semgrep
           bandit-report.json|Bandit Scan|Bandit|sast-bandit
@@ -1009,6 +2972,21 @@ jobs:
           trivy-config-report.json|Trivy Scan|Trivy IaC|iac-trivy-config
           checkov-report.json|Checkov Scan|Checkov|iac-checkov
           gitleaks-report.json|Gitleaks Scan|Gitleaks|secrets-gitleaks
+          shellcheck-report.json|Generic Findings Import|ShellCheck|sast-shellcheck
+          psscriptanalyzer-report.json|Generic Findings Import|PSScriptAnalyzer|sast-psscriptanalyzer
+          hadolint-report.json|Hadolint Dockerfile check|Hadolint|iac-hadolint
+          osv-report.json|OSV Scan|OSV-Scanner|sca-osv
+          lockpflicht-report.json|Generic Findings Import|Lockfile-Pflicht|sca-lockpflicht
+          trufflehog-report.json|Trufflehog Scan|TruffleHog|secrets-trufflehog
+          trufflehog-unverifiziert-report.json|Generic Findings Import|TruffleHog unverifiziert|secrets-trufflehog
+          gosec-report.json|Gosec Scanner|Gosec|sast-gosec
+          cppcheck-report.json|SARIF|Cppcheck|sast-cppcheck
+          flawfinder-report.json|SARIF|Flawfinder|sast-flawfinder
+          govulncheck-report.json|Govulncheck Scanner|Govulncheck|sca-govulncheck
+          cargo-audit-report.json|CargoAudit Scan|cargo-audit|sca-cargo-audit
+          psalm-report.json|SARIF|Psalm|sast-psalm
+          spotbugs-report.xml|SpotBugs Scan|SpotBugs|sast-spotbugs
+          scs-report.json|SARIF|Security Code Scan|sast-security-code-scan
           "
           geladen=0; fehler=0
           while IFS='|' read -r datei scan_type titel job; do
@@ -1022,6 +3000,9 @@ jobs:
             fi
             pfad="$(find berichte -name "${datei}" -type f -print -quit 2>/dev/null)"
             if [ -z "${pfad}" ]; then echo "::error::${datei}: kein Artefakt"; fehler=$((fehler + 1)); continue; fi
+            if [ -f "${pfad}.vollstaendig" ] && grep -qx nicht-zutreffend "${pfad}.vollstaendig"; then
+              echo "${datei}: keine passenden Dateien im Repo, nicht geladen"; continue
+            fi
             # Semgrep schliesst seit 20.11.2026 wie die anderen: eigener Fingerprint im Scanner-Job, Trockenlauf
             # 106 Lauf 22623 mit jedem Fund eindeutig in allen 10 Repos. Vorher lud Semgrep immer mit false.
             if [ -f "${pfad}.vollstaendig" ]; then
@@ -1046,13 +3027,17 @@ jobs:
               schliessen=false
               echo "::warning::${datei}: Bericht nicht als vollstaendig markiert, DefectDojo schliesst nichts"
             fi
+            # verified=true nur fuer den TruffleHog-Bericht: er enthaelt seit 18.12.2026 nur verifizierte Funde.
+            # Der Router macht aus einem Trufflehog-Scan-Fund ohne verified=true kein Ticket (Hermes 18.12.2026).
+            verifiziert=false
+            [ "${datei}" = trufflehog-report.json ] && verifiziert=true
             http=$(curl -sS -o /tmp/dd.json -w '%{http_code}' -X POST "${DD_URL}/api/v2/reimport-scan/" \
               -H "Authorization: Token ${DD_TOKEN}" \
               -F "scan_type=${scan_type}" -F "file=@${pfad}" -F "auto_create_context=true" \
               -F "product_type_name=${PRODUKT_TYP}" -F "product_name=${PRODUKT}" \
               -F "engagement_name=${ENGAGEMENT}" -F "test_title=${titel} (${ENGAGEMENT})" \
-              -F "minimum_severity=Info" -F "close_old_findings=${schliessen}" -F "active=true" -F "verified=false" \
-              -F "branch_tag=${BRANCH}" -F "commit_hash=${COMMIT}") || http=000
+              -F "minimum_severity=Info" -F "close_old_findings=${schliessen}" -F "active=true" \
+              -F "verified=${verifiziert}" -F "branch_tag=${BRANCH}" -F "commit_hash=${COMMIT}") || http=000
             if [ "${http}" = 200 ] || [ "${http}" = 201 ]; then
               geladen=$((geladen + 1))
               echo "${datei}: HTTP ${http} test_id=$(jq -r '.test_id // "?"' /tmp/dd.json) schliessen=${schliessen}"
@@ -1075,7 +3060,7 @@ jobs:
           CR_TROCKEN: ${{ inputs.coderabbit_trockenlauf }}
           GITHUB_TOKEN: ${{ secrets.CODERABBIT_GITHUB_TOKEN }}
           DD_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DD_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DD_TOKEN: ${{ secrets.DEFECTDOJO_HUB_TOKEN }}
           PRODUKT: ${{ inputs.produkt }}
           PRODUKT_TYP: ${{ inputs.produkt_typ }}
           COMMIT: ${{ github.sha }}
@@ -1084,7 +3069,7 @@ jobs:
           set -uo pipefail
           [ -n "${CR_REPO:-}" ] || { echo "CodeRabbit: coderabbit_repo leer, aus"; exit 0; }
           [ -n "${DD_URL:-}" ] && [ -n "${DD_TOKEN:-}" ] \
-            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_API_TOKEN fehlt"; exit 1; }
+            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_HUB_TOKEN fehlt"; exit 1; }
           [ -n "${GITHUB_TOKEN:-}" ] || { echo "::error::CODERABBIT_GITHUB_TOKEN fehlt (Lesen auf PRs)"; exit 1; }
           ENGAGEMENT="${CR_REPO##*/}"
           cat > /tmp/coderabbit_nach_dojo.py <<'PY'
@@ -1328,7 +3313,10 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     needs: [secrets-gitleaks, sast-semgrep, sast-bandit, sca-trivy, sca-kritisch, iac-trivy-config, iac-checkov,
-            sbom-syft, qualitaet, upload-defectdojo, upload-dependencytrack]
+            sprachen, sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, sca-lockpflicht,
+            secrets-trufflehog, sast-gosec, sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit,
+            sast-psalm, sast-spotbugs,
+            sast-security-code-scan, sbom-syft, qualitaet, upload-defectdojo, upload-dependencytrack]
     if: always()
     steps:
       - name: Ergebnisse auswerten
@@ -1350,7 +3338,7 @@ jobs:
               print(f"{'ok ' if ok else 'ROT'} {job}: {r}")
               if not ok:
                   rot.append(f"{job}={r}")
-          erwartet = 11
+          erwartet = 26
           if len(needs) != erwartet:
               rot.append(f"needs hat {len(needs)} statt {erwartet} Eintraege")
           if rot:
