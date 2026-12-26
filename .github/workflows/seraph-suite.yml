@@ -20,6 +20,11 @@ on:
     - cron: "23 4 * * 1"   # Slot aus 106 ci-templates/nachtlauf.yml
   workflow_dispatch:
 
+# Rechte des Job-Tokens: nur Lesen, wie im Hub (.gitea/workflows/suite.yml). Ohne den Block meldet checkov CKV2_GHA_1
+# in jedem Repo (DEV-Tickets 25.12.2026). suite_drift meldet weitere Rechte.
+permissions:
+  contents: read
+
 # PRs: ein neuerer Push bricht den aelteren Lauf ab. Auf dem Standardbranch traegt die Gruppe die SHA, dort wird nie
 # abgebrochen.
 concurrency:

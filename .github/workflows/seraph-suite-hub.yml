@@ -717,9 +717,12 @@ jobs:
       - name: Trivy fs
         run: |
           # Klare Fehlerzeile statt stillem Abbruch: Zeitlimit, Exit von Trivy, fehlender Bericht.
+          # requirements.lock (uv pip compile --generate-hashes) liest Trivy nur ueber --file-patterns, ohne das Muster
+          # bleibt die Datei unsichtbar (Probe 25.12.2026, DEV-Tickets). Das Muster ergaenzt, die Standardnamen bleiben.
           set -uo pipefail
           rc=0
           timeout 900 trivy fs --scanners vuln --severity CRITICAL,HIGH,MEDIUM \
+            --file-patterns 'pip:(^|/)requirements\.lock$' \
             --db-repository mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
             --format json --output trivy-fs-report.json --exit-code 0 . 2> trivy-fs.log || rc=$?
           cat trivy-fs.log >&2
@@ -920,15 +923,48 @@ jobs:
               ("keeper_ordner", re.compile(r"""^\s*(?:-\s*)?["']?[A-Za-z0-9_.-]*_path["']?\s*:\s*["']?IT/""")),
               ("platzhalter", re.compile(r"""[:=]\s*["']?__[A-Za-z0-9_]+__["']?\s*(?:#.*)?$""")),
           ]
+          # DEV-Tickets 25.12.2026 (410, DEV-00393): JSON kennt keine Inline-Ausnahme. Ein Schluessel auf Type, Mode
+          # oder Kind mit einem reinen Buchstabenwert ist ein Aufzaehlungswert ("passwordRequiredType":
+          # "deviceDefault"). Nur in .json, nur Buchstaben, hoechstens 40 Zeichen.
+          JSON_MUSTER = [
+              ("json_aufzaehlung",
+               re.compile(r"""^\s*"[A-Za-z]*(?:Type|Mode|Kind)"\s*:\s*"[A-Za-z]{1,40}"\s*,?\s*$""")),
+          ]
+          # Ein Wert unter diesen Schluesseln geht immer weiter, auch wenn die transformierte Zeile ein Muster trifft.
+          GEHEIM = re.compile(r"(?i)passw|secret|token|credential|private|api_?key")
+          def yaml_trans(pfad):
+              # DEV-Tickets 25.12.2026 (020, DEV-00252): detect-secrets liest YAML zusaetzlich ueber YAMLTransformer,
+              # der Flow-Mappings ({ ip:, mac: }) in einzelne Zeilen zerlegt. Funde aus diesem Durchgang tragen die
+              # transformierte Zeilennummer. Ohne detect_secrets (kommt mit checkov) gilt nur die Rohzeile.
+              if not pfad.lower().endswith((".yml", ".yaml")):
+                  return None
+              try:
+                  from detect_secrets.transformers.yaml import YAMLTransformer
+                  with open(pfad, encoding="utf-8", errors="replace") as fh:
+                      return YAMLTransformer().parse_file(fh)
+              except Exception:
+                  return None
           def zeile(fund):
               pfad = (fund.get("repo_file_path") or fund.get("file_path") or "").lstrip("/").replace("\\", "/")
               nr = (fund.get("file_line_range") or [0])[0]
               if not isinstance(nr, int) or nr < 1:
-                  return pfad, nr, None
+                  return pfad, nr, None, None
               try:
-                  return pfad, nr, open(pfad, encoding="utf-8", errors="replace").read().splitlines()[nr - 1]
-              except (OSError, IndexError):
-                  return pfad, nr, None
+                  roh = open(pfad, encoding="utf-8", errors="replace").read().splitlines()
+              except OSError:
+                  return pfad, nr, None, None
+              trans = yaml_trans(pfad) or []
+              return (pfad, nr, roh[nr - 1] if nr <= len(roh) else None,
+                      trans[nr - 1] if nr <= len(trans) else None)
+          def regel_fuer(pfad, roh, trans):
+              muster = MUSTER + (JSON_MUSTER if pfad.lower().endswith(".json") else [])
+              treffer = lambda t: next((n for n, m in muster if t is not None and m.search(t)), None)
+              if treffer(roh):
+                  return treffer(roh)
+              # Transformierte Zeile nur, wenn die Rohzeile derselben Nummer keinen Geheimnis-Schluessel traegt.
+              if treffer(trans) and (roh is None or not GEHEIM.search(roh)):
+                  return treffer(trans) + " (yaml-transformiert)"
+              return None
           bericht = json.load(open("checkov-report.json"))
           verworfen = []
           for teil in bericht if isinstance(bericht, list) else [bericht]:
@@ -937,9 +973,8 @@ jobs:
               for fund in res.get("failed_checks") or []:
                   regel = None
                   if fund.get("check_id") == "CKV_SECRET_6":
-                      pfad, nr, text = zeile(fund)
-                      if text is not None:
-                          regel = next((n for n, m in MUSTER if m.search(text)), None)
+                      pfad, nr, roh, trans = zeile(fund)
+                      regel = regel_fuer(pfad, roh, trans)
                   if regel:
                       verworfen.append(f"{pfad}:{nr} {regel}")
                   else:
@@ -951,7 +986,8 @@ jobs:
                   if isinstance(summe, dict) and isinstance(summe.get("failed"), int):
                       summe["failed"] -= weg
           json.dump(bericht, open("checkov-report.json", "w"))
-          print(f"CKV_SECRET_6-Filter: {len(verworfen)} Funde verworfen (Keeper-Pfad, Keeper-Ordner, Platzhalter)")
+          print(f"CKV_SECRET_6-Filter: {len(verworfen)} Funde verworfen (Keeper-Pfad, Keeper-Ordner, Platzhalter,"
+                " JSON-Aufzaehlung)")
           for z in verworfen:
               print("  verworfen:", z)
           PY
@@ -1542,7 +1578,9 @@ jobs:
           AUS = {"node_modules", "vendor", "testdata", "fixtures", "tests", "test", "archive", "site-packages",
                  ".venv", "venv"}
           MANIFEST = ("pyproject.toml", "setup.py", "setup.cfg")
-          LOCK = {"requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "pylock.toml"}
+          # requirements.lock lesen Trivy und osv-scanner nur mit den Zusaetzen in ihren Schritten (DEV-Tickets 25.12.).
+          LOCK = {"requirements.txt", "requirements.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock",
+                  "pylock.toml"}
           # uv-Arbeitsbereiche haben ein Lock an der Wurzel fuer alle Mitglieder.
           WURZEL_LOCK = {"uv.lock", "pylock.toml"}
           dateien = [d for d in subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
@@ -1594,7 +1632,8 @@ jobs:
                   "title": f"Lockfile fehlt: {pfad}",
                   "severity": "Medium",
                   "description": (f"{pfad} deklariert Python-Abhaengigkeiten, aber im Ordner liegt kein Lockfile "
-                                  "(requirements.txt, poetry.lock, uv.lock, Pipfile.lock, pdm.lock). Trivy fs und "
+                                  "(requirements.txt, requirements.lock, poetry.lock, uv.lock, Pipfile.lock, pdm.lock, "
+                                  "pylock.toml). Trivy fs und "
                                   "osv-scanner lesen keine pyproject.toml und setup.py: bekannte Luecken in den "
                                   "Paketen bleiben unsichtbar. Abhilfe: Lockfile mit Hashes erzeugen und mit dem "
                                   "Manifest einchecken, z. B. pip-compile --generate-hashes (siehe "
@@ -1659,9 +1698,15 @@ jobs:
           # gehen nicht an api.osv.dev. --no-resolve und --no-call-analysis: kein deps.dev, kein Bau.
           # Ohne Netz liefert derselbe Lauf mit Cache dieselben Funde (Probe 14.12.2026, unshare -n).
           set -uo pipefail
+          # requirements.lock kennt osv-scanner nicht von selbst: jede Datei geht mit dem Typ requirements.txt als
+          # zusaetzliches Lockfile mit (-L ergaenzt den Verzeichnislauf, Probe 25.12.2026, DEV-Tickets).
+          locks=()
+          while IFS= read -r -d '' f; do locks+=(-L "requirements.txt:${f}"); done \
+            < <(git ls-files -z -- 'requirements.lock' '*/requirements.lock')
+          echo "requirements.lock als Zusatz: $(( ${#locks[@]} / 2 ))"
           rc=0
           timeout 900 osv-scanner scan source -r --offline-vulnerabilities --download-offline-databases \
-            --no-resolve --no-call-analysis=all --allow-no-lockfiles \
+            --no-resolve --no-call-analysis=all --allow-no-lockfiles "${locks[@]}" \
             --format json --output-file osv-report.json . > osv.log 2>&1 || rc=$?
           cat osv.log
           if [ "${rc}" -eq 124 ]; then
