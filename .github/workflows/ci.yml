@@ -1,11 +1,16 @@
 ---
 # CI
-# Mindeststand CI: Secrets-Scan, Lint, vorhandene Tests. Rueckweg: diese Datei loeschen.
+# Mindeststand CI: Lint und vorhandene Tests. Rueckweg: diese Datei loeschen.
+# Der Secrets-Scan steht seit 30.12.2026 in secrets-scan.yml und laeuft dort auf jedem Branch;
+# vorher lief er mit dieser Datei bei push nur auf master. Diese Datei laeuft wie bisher bei push
+# nur auf master und bei pull_request.
 # Runner-Label wie in den uebrigen Seraph-Repos. Auf Gitea laufen gespiegelte Pushes nicht
 # von selbst an, deshalb zusaetzlich schedule und workflow_dispatch.
 name: CI
 
 on:
+  # push only on master; a branch is checked by its pull_request run (Gitea leads, PRs are opened in Gitea).
+  # The secrets scan keeps running on every branch push, see secrets-scan.yml.
   push:
     branches: [master]
   pull_request:
@@ -24,31 +29,6 @@ permissions:
   contents: read
 
 jobs:
-  gitleaks:
-    name: Secrets (gitleaks)
-    runs-on: [self-hosted, gitea-runner]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-      - name: Install gitleaks 8.18.4
-        run: |
-          curl -sSfL -o /tmp/gitleaks.tar.gz             https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz
-          # SHA256 aus gitleaks_8.18.4_checksums.txt der offiziellen Release-Dateien
-          echo "ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d  /tmp/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
-          gitleaks version
-      - name: Scan git history
-        run: |
-          # Ab 8.19 heisst der Befehl `git`, davor `detect`.
-          if gitleaks git --help >/dev/null 2>&1; then
-            gitleaks git --log-opts=HEAD --no-banner --redact --exit-code 1 .
-          else
-            gitleaks detect --log-opts=HEAD --source . --no-banner --redact --exit-code 1
-          fi
-      - name: gitleaks rule test (Keeper UID rule, HEAD-only scan)
-        run: GITLEAKS="gitleaks" bash tests/gitleaks/test-gitleaks-rules.sh
-
   toml:
     name: Hugo-Konfiguration
     runs-on: [self-hosted, gitea-runner]
@@ -71,5 +51,5 @@ jobs:
           python-version: '3.12'
       - name: pytest
         run: |
-          python -m pip install --quiet pytest
+          python -m pip install --quiet pytest pyyaml
           python -m pytest -q -p no:cacheprovider tests
