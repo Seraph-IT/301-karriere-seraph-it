@@ -15,7 +15,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref
+    || format('{0}@{1}', github.ref, github.sha) }}
   cancel-in-progress: true
 
 permissions:

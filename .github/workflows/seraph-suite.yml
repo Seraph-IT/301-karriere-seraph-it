@@ -25,13 +25,13 @@ on:
 permissions:
   contents: read
 
-# PRs: ein neuerer Push bricht den aelteren Lauf ab. Auf dem Standardbranch traegt die Gruppe die SHA, dort wird nie
-# abgebrochen.
+# Nur PR-Laeufe brechen ab: ein neuerer Push auf denselben PR ersetzt den alten Lauf. Alles andere (main, Tags,
+# schedule, dispatch) bekommt Ref und SHA als eigene Gruppe und wird nie abgebrochen (Kanon 042 PR 268/271,
+# 042 scripts/concurrency_pruefen.py).
 concurrency:
-  # Gefaltet (>-), damit keine Zeile ueber 120 Zeichen hat (ansible-lint in 002, 26.11.2026).
   group: >-
-    ${{ github.workflow }}-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main')
-    && github.sha || github.ref }}
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref
+    || format('{0}@{1}', github.ref, github.sha) }}
   cancel-in-progress: true
 
 jobs:
